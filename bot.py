@@ -65,7 +65,7 @@ def save_settings(settings):
 
 GUILD_SETTINGS = load_settings()
 # 기존 서버의 활성화 상태를 새 명령어 이름으로 이전합니다. 설정 데이터는 그대로 유지합니다.
-_FEATURE_KEY_MIGRATIONS = {"입장로그": "입장", "퇴장로그": "퇴장", "번역": "번역시작", "제재": "경고", "제재로그": "경고로그", "제재지우기": "경고삭제", "문의함": "소리함", "신고함": "소리함"}
+_FEATURE_KEY_MIGRATIONS = {"입장로그": "입장", "퇴장로그": "퇴장", "번역": "번역시작", "제재": "경고", "제재로그": "경고로그", "제재지우기": "경고삭제", "제재단어": "경고단어", "문의함": "소리함", "신고함": "소리함"}
 for _guild_data in GUILD_SETTINGS.values():
     if isinstance(_guild_data.get("enabled"), list):
         _guild_data["enabled"] = list(dict.fromkeys(_FEATURE_KEY_MIGRATIONS.get(k, k) for k in _guild_data["enabled"]))
@@ -354,7 +354,7 @@ async def check_auth_form_cb(interaction: discord.Interaction):
     embed = discord.Embed(title="📝 등록된 인증 메세지", description=preview, color=discord.Color.blue())
     await interaction.response.send_message(embed=embed, ephemeral=True, delete_after=5)
 
-# ---------- 제재/검열 단어 ----------
+# ---------- 경고/검열 단어 ----------
 def make_set_words(key: str, label: str, done_text: str):
     @app_commands.describe(단어=f"{label}를 입력하세요. 여러 개는 쉼표(,)로 구분해 한 번에 넣을 수 있습니다.")
     @admin_only
@@ -494,83 +494,85 @@ async def approve_user_cb(interaction: discord.Interaction, 유저: discord.Memb
     except discord.Forbidden:
         await interaction.followup.send("❌ 봇의 서열(역할 순위)이 타겟 유저 또는 지급 역할보다 낮아 처리에 실패했습니다.", delete_after=5)
 
-# ================= [ 공통 제재 및 전과 추가 로직 ] =================
+# ================= [ 공통 경고 및 경고 추가 로직 ] =================
 async def punish_user(guild: discord.Guild, member: discord.Member, reason: str, punisher: str = "시스템 자동 검열") -> bool:
-    """자동/수동 제재 공통 처리: 전과 역할, 누적 일수 타임아웃, 20범 영구 차단."""
+    """경고 누적을 적용합니다. 최대 경고 도달 시 영구 추방합니다."""
     if not guild or not member or not guild.me:
         return False
 
-    log_channel_id = GUILD_SETTINGS.get(guild.id, {}).get("punish_log_channel")
+    gs = GUILD_SETTINGS.setdefault(guild.id, {})
+    max_warnings = max(1, min(20, int(gs.get("warning_max_count", 20) or 20)))
+    timeout_minutes = max(0, int(gs.get("warning_timeout_minutes", 60) or 0))
+    log_channel_id = gs.get("punish_log_channel")
     log_channel = guild.get_channel(log_channel_id) if log_channel_id else None
 
     async def send_log(**kwargs):
-        if not log_channel:
-            return
-        try:
-            await log_channel.send(**kwargs)
-        except discord.HTTPException:
-            pass
+        if log_channel:
+            try:
+                await log_channel.send(**kwargs)
+            except discord.HTTPException:
+                pass
 
     if member.bot or member.id == guild.owner_id or member.top_role >= guild.me.top_role:
-        embed = discord.Embed(title="❌ 제재 권한 실패 경고", color=discord.Color.dark_red())
-        embed.description = f"{member.mention}님은 봇의 역할 순위 또는 대상 조건 때문에 제재할 수 없습니다."
+        embed = discord.Embed(title="❌ 경고 권한 실패", color=discord.Color.dark_red())
+        embed.description = f"{member.mention}님은 봇의 역할 순위 또는 대상 조건 때문에 경고할 수 없습니다."
         await send_log(embed=embed)
         return False
 
     current_count = 0
     roles_to_remove = []
     for role in member.roles:
-        if role.name.startswith("전과 ") and role.name.endswith("범"):
-            try:
-                count = int(role.name.replace("전과 ", "").replace("범", "").strip())
-                if count > current_count:
-                    current_count = count
-                roles_to_remove.append(role)
-            except ValueError:
-                continue
+        match = re.fullmatch(r"(?:경고(\d+)|전과\s*(\d+)범)", role.name)
+        if match:
+            count = int(match.group(1) or match.group(2))
+            current_count = max(current_count, count)
+            roles_to_remove.append(role)
     current_count += 1
 
     try:
-        if current_count >= 20:
-            await member.ban(reason=f"전과 20범 달성 ({reason})"[:512])
-            embed = discord.Embed(title="🚨 유저 영구 차단 (BAN)", color=discord.Color.red(), timestamp=discord.utils.utcnow())
-            embed.add_field(name="👤 대상자", value=f"{member.mention} ({member.name})", inline=True)
-            embed.add_field(name="🔨 집행자", value=str(punisher), inline=True)
-            embed.add_field(name="💬 최종 사유", value=reason[:1024], inline=False)
+        if current_count >= max_warnings:
+            await member.ban(reason=f"경고 {current_count}회 누적 (최대 {max_warnings}회): {reason}"[:512])
+            embed = discord.Embed(title="🚨 경고 누적에 따른 영구 추방", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+            embed.add_field(name="대상자", value=f"{member.mention} ({member.name})", inline=True)
+            embed.add_field(name="집행자", value=str(punisher), inline=True)
+            embed.add_field(name="누적 경고", value=f"{current_count}/{max_warnings}", inline=True)
+            embed.add_field(name="최종 사유", value=reason[:1024], inline=False)
             await send_log(embed=embed)
             return True
 
-        punish_days = min(current_count, 28)
-        await member.edit(
-            timed_out_until=discord.utils.utcnow() + datetime.timedelta(days=punish_days),
-            reason=f"전과 {current_count}범 제재 ({reason})"[:512],
-        )
-
-        role_name = f"전과 {current_count}범"
+        timeout_total = timeout_minutes * current_count
+        if timeout_total > 0:
+            await member.edit(
+                timed_out_until=discord.utils.utcnow() + datetime.timedelta(minutes=timeout_total),
+                reason=f"경고 {current_count}회 ({timeout_total}분 타임아웃): {reason}"[:512],
+            )
+        if roles_to_remove:
+            await member.remove_roles(*roles_to_remove, reason="경고 단계 갱신")
+        role_name = f"경고{current_count}"
         role = discord.utils.get(guild.roles, name=role_name)
         if not role:
-            role = await guild.create_role(name=role_name, reason="전과 시스템 자동 생성")
-        if roles_to_remove:
-            await member.remove_roles(*roles_to_remove, reason="전과 단계 갱신")
-        await member.add_roles(role, reason="전과 단계 갱신")
+            role = await guild.create_role(name=role_name, reason="경고 시스템 자동 생성")
+        await member.add_roles(role, reason="경고 단계 갱신")
 
-        embed = discord.Embed(title="⚠️ 유저 제재 알림", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
-        embed.add_field(name="👤 대상자", value=f"{member.mention} ({member.name})", inline=True)
-        embed.add_field(name="🔨 집행자", value=str(punisher), inline=True)
-        embed.add_field(name="📜 조치 내용", value=f"**{role_name}** 부여 및 **{punish_days}일간** 타임아웃", inline=False)
-        embed.add_field(name="💬 제재 사유", value=reason[:1024], inline=False)
+        embed = discord.Embed(title="⚠️ 유저 경고 알림", color=discord.Color.orange(), timestamp=discord.utils.utcnow())
+        embed.add_field(name="대상자", value=f"{member.mention} ({member.name})", inline=True)
+        embed.add_field(name="집행자", value=str(punisher), inline=True)
+        embed.add_field(name="경고 단계", value=f"**{role_name}** ({current_count}/{max_warnings})", inline=True)
+        embed.add_field(name="타임아웃", value=f"{timeout_total}분" if timeout_total else "없음", inline=True)
+        embed.add_field(name="경고 사유", value=reason[:1024], inline=False)
         await send_log(embed=embed)
+        save_settings(GUILD_SETTINGS)
         return True
     except discord.Forbidden:
-        await send_log(content=f"❌ **제재 권한 부족:** {member.mention}에게 타임아웃/역할 조치를 할 권한이 없습니다. 봇 역할 순위를 확인해 주세요.")
+        await send_log(content=f"❌ **경고 권한 부족:** {member.mention}에게 타임아웃/역할 조치를 할 권한이 없습니다. 봇 역할 순위를 확인해 주세요.")
         return False
     except discord.HTTPException as exc:
-        await send_log(content=f"❌ **제재 실행 실패:** `{str(exc)[:500]}`")
+        await send_log(content=f"❌ **경고 실행 실패:** `{str(exc)[:500]}`")
         return False
 
 
 async def send_punish_log(guild: discord.Guild, embed: discord.Embed):
-    """제재 로그 채널이 설정되어 있으면 기록합니다."""
+    """경고 로그 채널이 설정되어 있으면 기록합니다."""
     log_channel_id = GUILD_SETTINGS.get(guild.id, {}).get("punish_log_channel")
     log_channel = guild.get_channel(log_channel_id) if log_channel_id else None
     if log_channel:
@@ -580,11 +582,11 @@ async def send_punish_log(guild: discord.Guild, embed: discord.Embed):
             pass
 
 
-@app_commands.describe(멤버="제재할 멤버를 선택하세요.", 사유="제재 사유를 입력하세요.")
+@app_commands.describe(멤버="경고할 멤버를 선택하세요.", 사유="경고 사유를 입력하세요.")
 @app_commands.default_permissions(moderate_members=True)
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(moderate_members=True)
-async def manual_punish_cb(interaction: discord.Interaction, 멤버: discord.Member, 사유: str = "관리자 수동 제재"):
+async def manual_punish_cb(interaction: discord.Interaction, 멤버: discord.Member, 사유: str = "관리자 수동 경고"):
     if not await require_setting_channel(interaction, "경고로그", "경고"):
         return
     await interaction.response.defer(ephemeral=True)
@@ -622,35 +624,33 @@ async def clear_punish_cb(interaction: discord.Interaction, 멤버: discord.Memb
         current_count = 0
         roles_to_remove = []
         for r in 멤버.roles:
-            if r.name.startswith("전과 ") and r.name.endswith("범"):
-                try:
-                    current_count = int(r.name.replace("전과 ", "").replace("범", "").strip())
-                    roles_to_remove.append(r)
-                except ValueError:
-                    continue
+            match = re.fullmatch(r"(?:경고(\d+)|전과\s*(\d+)범)", r.name)
+            if match:
+                current_count = max(current_count, int(match.group(1) or match.group(2)))
+                roles_to_remove.append(r)
 
         if roles_to_remove:
             await 멤버.remove_roles(*roles_to_remove)
 
         next_count = max(0, current_count - 1)
-        action_description = "대상자의 타임아웃 해제 및 전과 누적 단계를 초기화했습니다."
+        action_description = "대상자의 타임아웃 해제 및 경고 누적 단계를 초기화했습니다."
 
         if next_count > 0:
-            new_role_name = f"전과 {next_count}범"
+            new_role_name = f"경고{next_count}"
             role = discord.utils.get(guild.roles, name=new_role_name)
             if not role:
                 try:
                     role = await guild.create_role(name=new_role_name)
                 except discord.HTTPException:
                     if log_channel:
-                        await log_channel.send("❌ **전과 스택 조정 실패:** 서버의 역할 개수 한도가 초과되었습니다.")
-                    await interaction.followup.send("❌ 서버 역할 개수 제한으로 인해 새로운 전과 역할을 만들지 못했습니다.")
+                        await log_channel.send("❌ **경고 스택 조정 실패:** 서버의 역할 개수 한도가 초과되었습니다.")
+                    await interaction.followup.send("❌ 서버 역할 개수 제한으로 인해 새로운 경고 역할을 만들지 못했습니다.")
                     return
             await 멤버.add_roles(role)
-            action_description = f"타임아웃을 해제하고 전과 스택을 1단계 격하했습니다. (**전과 {current_count}범** ➡️ **{new_role_name}**)"
+            action_description = f"타임아웃을 해제하고 경고 스택을 1단계 격하했습니다. (**경고{current_count}** ➡️ **{new_role_name}**)"
 
         if log_channel:
-            embed = discord.Embed(title="🔓 유저 제재 감면 및 복구 리포트", color=discord.Color.green(), timestamp=discord.utils.utcnow())
+            embed = discord.Embed(title="🔓 유저 경고 감면 및 복구 리포트", color=discord.Color.green(), timestamp=discord.utils.utcnow())
             embed.add_field(name="👤 대상자", value=f"{멤버.mention} ({멤버.name})", inline=True)
             embed.add_field(name="🔨 실행 관리자", value=str(interaction.user.name), inline=True)
             embed.description = action_description
@@ -664,7 +664,7 @@ async def clear_punish_cb(interaction: discord.Interaction, 멤버: discord.Memb
         await interaction.followup.send(f"❌ 예외 에러 발생: {e}", delete_after=5)
 
 # ---------- 추방 = 영구 차단(밴) ----------
-@app_commands.describe(멤버="추방(영구 차단)할 멤버를 선택하세요.", 사유="추방 사유를 입력하세요. (감사 로그와 제재 로그에 기록됩니다)")
+@app_commands.describe(멤버="추방(영구 차단)할 멤버를 선택하세요.", 사유="추방 사유를 입력하세요. (감사 로그와 경고 로그에 기록됩니다)")
 @app_commands.default_permissions(ban_members=True)
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(ban_members=True)
@@ -1374,7 +1374,7 @@ def build_guide_embed(guild_id: int, page: str) -> discord.Embed:
                 "`/설정 [기능]` — 채널·역할 선택창 또는 문구 입력창을 엽니다.\n"
                 "`/체크 [기능]` — 현재 저장된 설정을 확인합니다.\n"
                 "`/제거 [기능] [값]` — 설정을 지웁니다. 단어 기능은 `값`에 단어를 적으면 그 단어만, 비우면 전체를 지우고, `인증지급`은 등록된 역할 전체를 비웁니다.\n"
-                "`/초기화 [기능]` — `인증지급`·`제재단어`·`검열단어` 목록을 모두 비웁니다. 확인창에서 ✅ 를 눌러야 실행되고 ❌ 는 취소예요.\n"
+                "`/초기화 [기능]` — `인증지급`·`경고단어`·`검열단어` 목록을 모두 비웁니다. 확인창에서 ✅ 를 눌러야 실행되고 ❌ 는 취소예요.\n"
                 "`/설정 소리함` — 소리함 제목, 안내 채널, 티켓에서 도움을 줄 역할, 문의·신고·상담·기타 종류를 선택하고 마지막에 안내 내용을 작성합니다."
             ),
             inline=False,
@@ -1399,10 +1399,10 @@ def build_guide_embed(guild_id: int, page: str) -> discord.Embed:
             inline=False,
         )
         embed.add_field(
-            name="🔨 제재가 안 될 때",
+            name="🔨 경고가 안 될 때",
             value=(
-                "**문제** `제재` 기능이 꺼져 있으면 `/경고` `/경고삭제` 명령어가 생기지 않고, `경고로그`가 비어 있으면 실행되지 않아요. 소리함의 신고 티켓을 처리할 때도 경고 로그 채널이 필요해요. 봇보다 역할이 높거나 같은 사람, 서버장, 봇은 제재할 수 없어요.\n"
-                "**해결** ① `/활성화`에서 제재 기능을 켜세요. ② `/설정 경고로그`로 로그 채널을 정하세요. ③ 봇에게 멤버 타임아웃·차단 권한을 주고, 봇 역할을 조치할 사람들보다 위로 올리세요."
+                "**문제** `경고` 기능이 꺼져 있으면 `/경고` `/경고삭제` 명령어가 생기지 않고, `경고로그`가 비어 있으면 실행되지 않아요. 소리함의 신고 티켓을 처리할 때도 경고 로그 채널이 필요해요. 봇보다 역할이 높거나 같은 사람, 서버장, 봇은 경고할 수 없어요.\n"
+                "**해결** ① `/활성화`에서 경고 기능을 켜세요. ② `/설정 경고로그`로 로그 채널을 정하세요. ③ 봇에게 멤버 타임아웃·차단 권한을 주고, 봇 역할을 조치할 사람들보다 위로 올리세요."
             ),
             inline=False,
         )
@@ -1879,12 +1879,12 @@ async def inquiry_reminder_loop():
                     print(f"문의 닫기 알림 오류: {exc}")
 
 # ====================================================================
-# 🚨 신고함 (사유 작성 → 신고 대상 선택 → 신고자 + 제재 권한자만 보는 비공개 신고방)
+# 🚨 신고함 (사유 작성 → 신고 대상 선택 → 신고자 + 경고 권한자만 보는 비공개 신고방)
 # ====================================================================
 REPORT_FEATURE = "신고함"
 REPORT_PANEL_TITLE = "🚨 신고함"   # 안내글 제목은 고정입니다.
 REPORT_REASON_FIELD = "📝 신고 사유"
-REPORT_AGREE_TEXT = "동의를 하시면 신고를 당한 사용자는 제재가 들어가 서버이용이 일시적, 혹은 영구적으로 중지 될수 있습니다."
+REPORT_AGREE_TEXT = "동의를 하시면 신고를 당한 사용자는 경고가 들어가 서버이용이 일시적, 혹은 영구적으로 중지 될수 있습니다."
 _REPORT_STAFF_PERMS = ("administrator", "moderate_members", "ban_members", "kick_members")
 _REPORT_LOCKS = {}
 _DECIDING_REPORTS = set()
@@ -1996,7 +1996,7 @@ async def create_report_room(interaction: discord.Interaction, picked, reason: s
         category = panel_channel.category if panel_channel else None
         number = int(gs.get("report_count", 0)) + 1
 
-        # 신고자 + 제재 권한을 가진 역할 + 봇만 보이게 하고, 신고 대상은 어떤 경우에도 숨깁니다.
+        # 신고자 + 경고 권한을 가진 역할 + 봇만 보이게 하고, 신고 대상은 어떤 경우에도 숨깁니다.
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             reporter: _grantable(me.guild_permissions, *_VIEWER_PERMS),
@@ -2035,7 +2035,7 @@ async def create_report_room(interaction: discord.Interaction, picked, reason: s
     embed.add_field(name="🎯 신고 대상", value=target.mention, inline=True)
     embed.add_field(name=REPORT_REASON_FIELD, value=reason, inline=False)
     embed.add_field(name="⚠️ 동의 안내", value=REPORT_AGREE_TEXT, inline=False)
-    embed.set_footer(text="이 방은 신고자와 제재 권한을 가진 관리자만 볼 수 있어요.")
+    embed.set_footer(text="이 방은 신고자와 경고 권한을 가진 관리자만 볼 수 있어요.")
     try:
         await channel.send(
             content="@everyone",
@@ -2063,10 +2063,10 @@ async def _report_decide(interaction: discord.Interaction, agree: bool):
     reporter_id, target_id = info
     staff = _is_report_staff(interaction)
     if agree and not staff:
-        await interaction.response.send_message("❌ 동의는 제재 권한(관리자·타임아웃·추방·차단)을 가진 분만 누를 수 있습니다.", ephemeral=True)
+        await interaction.response.send_message("❌ 동의는 경고 권한(관리자·타임아웃·추방·차단)을 가진 분만 누를 수 있습니다.", ephemeral=True)
         return
     if not agree and not (staff or interaction.user.id == reporter_id):
-        await interaction.response.send_message("❌ 거절은 신고자 본인 또는 제재 권한을 가진 분만 누를 수 있습니다.", ephemeral=True)
+        await interaction.response.send_message("❌ 거절은 신고자 본인 또는 경고 권한을 가진 분만 누를 수 있습니다.", ephemeral=True)
         return
     if message.id in _DECIDING_REPORTS:
         await interaction.response.send_message("⏳ 이미 처리 중입니다.", ephemeral=True)
@@ -2076,16 +2076,16 @@ async def _report_decide(interaction: discord.Interaction, agree: bool):
     reason = next((f.value for f in (embed0.fields if embed0 else []) if f.name == REPORT_REASON_FIELD), "신고함으로 접수된 신고")
 
     if agree:
-        # 제재 기능과 경고로그가 준비되어 있어야 기존 제재 기능으로 처리할 수 있습니다.
+        # 경고 기능과 경고로그가 준비되어 있어야 기존 경고 기능으로 처리할 수 있습니다.
         problems = []
-        if not is_on(guild.id, "제재"):
-            problems.append("• **제재 기능**이 켜져 있지 않아요. `/활성화`에서 **제재**를 켜 주세요.")
+        if not is_on(guild.id, "경고"):
+            problems.append("• **경고 기능**이 켜져 있지 않아요. `/활성화`에서 **경고**를 켜 주세요.")
         log_id = GUILD_SETTINGS.get(guild.id, {}).get("punish_log_channel")
         if not log_id or guild.get_channel(log_id) is None:
             problems.append("• **경고로그 채널**이 설정되어 있지 않아요. " + setup_hint(guild.id, "경고로그"))
         if problems:
             await interaction.response.send_message(
-                "⚠️ 제재를 적용하려면 먼저 설정이 필요해요.\n" + "\n".join(problems) + "\n설정을 마친 뒤 다시 **동의**를 눌러 주세요.",
+                "⚠️ 경고를 적용하려면 먼저 설정이 필요해요.\n" + "\n".join(problems) + "\n설정을 마친 뒤 다시 **동의**를 눌러 주세요.",
                 ephemeral=True,
             )
             return
@@ -2098,28 +2098,28 @@ async def _report_decide(interaction: discord.Interaction, agree: bool):
         if agree:
             target = guild.get_member(target_id)
             if target is None:
-                done.title = "⚠️ 제재를 적용하지 못했습니다"
-                done.description = f"<@{target_id}>님이 이미 서버에 없어 제재를 적용할 수 없습니다.\n처리자: {interaction.user.mention}"
+                done.title = "⚠️ 경고를 적용하지 못했습니다"
+                done.description = f"<@{target_id}>님이 이미 서버에 없어 경고를 적용할 수 없습니다.\n처리자: {interaction.user.mention}"
                 done.color = discord.Color.orange()
             else:
-                # 제재 사유는 신고함에 적힌 내용 그대로 사용하고, 기존 /제재와 같은 제재 로직을 씁니다.
+                # 경고 사유는 신고함에 적힌 내용 그대로 사용하고, 기존 /경고와 같은 경고 로직을 씁니다.
                 ok = await punish_user(guild, target, reason, f"신고함 승인 ({interaction.user.name})")
                 if ok:
                     done.title = "✅ 신고가 승인되었습니다"
-                    done.description = f"{target.mention}님에게 제재가 적용되었습니다.\n처리자: {interaction.user.mention}"
-                    done.add_field(name="제재 사유", value=reason[:1024], inline=False)
+                    done.description = f"{target.mention}님에게 경고가 적용되었습니다.\n처리자: {interaction.user.mention}"
+                    done.add_field(name="경고 사유", value=reason[:1024], inline=False)
                     done.color = discord.Color.green()
                 else:
                     finished = False
-                    done.title = "❌ 제재 적용에 실패했습니다"
+                    done.title = "❌ 경고 적용에 실패했습니다"
                     done.description = "봇의 역할 순위·권한을 확인한 뒤 다시 **동의**를 눌러 주세요. (자세한 내용은 경고로그에 남습니다)"
                     done.color = discord.Color.dark_red()
         else:
             done.title = "❌ 신고가 거절되었습니다"
             if staff:
-                done.description = f"<@{reporter_id}>님의 신고가 거절되어 제재 없이 종료되었습니다.\n처리자: {interaction.user.mention}"
+                done.description = f"<@{reporter_id}>님의 신고가 거절되어 경고 없이 종료되었습니다.\n처리자: {interaction.user.mention}"
             else:
-                done.description = f"<@{reporter_id}>님이 직접 신고를 거절(철회)해 제재 없이 종료되었습니다."
+                done.description = f"<@{reporter_id}>님이 직접 신고를 거절(철회)해 경고 없이 종료되었습니다."
             done.color = discord.Color.red()
 
         if finished:
@@ -2352,7 +2352,7 @@ class SoriHamPanelView(discord.ui.View):
         for child in self.children:
             if isinstance(child, discord.ui.Button):
                 child.label = f"{title[:70]} 열기"
-    @discord.ui.button(label="소리함 열기", emoji="🎫", style=discord.ButtonStyle.secondary, custom_id="natto:soriham:open")
+    @discord.ui.button(label="소리함 열기", style=discord.ButtonStyle.secondary, custom_id="natto:soriham:open")
     async def open_ticket(self, interaction, button):
         gs = get_gs(interaction.guild.id)
         enabled = gs.get("soriham_features", [])
@@ -2374,6 +2374,13 @@ class SoriHamTicketView(discord.ui.View):
             await interaction.response.send_message("나또봇보다 높은 역할을 가진 사용자만 티켓을 닫을 수 있습니다.", ephemeral=True, delete_after=5); return
         await interaction.response.send_message("🔒 티켓을 닫았습니다. 5초 후 채널이 삭제됩니다.", ephemeral=True, delete_after=5)
         await asyncio.sleep(5)
+        try:
+            async for message in interaction.channel.history(limit=30, oldest_first=True):
+                if message.author == interaction.guild.me and message.embeds:
+                    await message.delete()
+                    break
+        except discord.HTTPException:
+            pass
         try: await interaction.channel.delete(reason=f"{interaction.user}가 소리함 티켓을 닫음")
         except discord.HTTPException: pass
     @discord.ui.button(label="닫기요청", emoji="📩", style=discord.ButtonStyle.secondary, custom_id="natto:soriham:request_close")
@@ -2566,22 +2573,26 @@ FEATURES = {
         "cat": "인증", "desc": "대기자에게 기본 역할과 추가 역할을 지급해 인증을 승인합니다.", "usage": "`유저` `추가역할`",
         "top": approve_user_cb,
     },
-    # ---------- 제재 ----------
+    # ---------- 경고 ----------
+    "경고설정": {
+        "cat": "경고", "desc": "최대 누적 경고 횟수와 경고 1회당 타임아웃 시간을 설정합니다.", "usage": "`최대 경고` `타임아웃 분`",
+        "set": manual_punish_cb, "check": manual_punish_cb,
+    },
     "경고로그": {
         "cat": "경고", "label": "경고 로그 채널", "store": "punish_log_channel",
-        "desc": "제재·전과·추방 내역이 기록될 채널을 정합니다.", "usage": "`채널`",
+        "desc": "경고·경고·추방 내역이 기록될 채널을 정합니다.", "usage": "`채널`",
         "set": make_set_channel("punish_log_channel", "경고 로그 채널"),
         "remove": make_remove_channel("punish_log_channel", "경고 로그 채널"),
         "check": make_check_channel("punish_log_channel", "경고 로그 채널"),
     },
-    "제재단어": {
-        "cat": "경고", "label": "제재 단어", "store": "ban_words",
-        "desc": "포함되면 메세지 삭제 + 자동 제재할 단어를 등록합니다.", "usage": "`단어`",
-        "descs": {"set": "자동 제재할 단어를 등록합니다. 쉼표(,)로 여러 개 가능.", "remove": "등록된 제재 단어 중 선택한 하나만 삭제합니다."},
-        "set": make_set_words("ban_words", "제재 단어", "🚨 **자동 제재 단어 추가 완료:**"),
-        "remove": make_remove_word("ban_words", "제재 단어"),
-        "check": make_check_words("ban_words", "제재 단어", "🚨"),
-        "reset": make_reset("ban_words", "제재 단어"),
+    "경고단어": {
+        "cat": "경고", "label": "경고 단어", "store": "ban_words",
+        "desc": "포함되면 메세지 삭제 + 자동 경고할 단어를 등록합니다.", "usage": "`단어`",
+        "descs": {"set": "자동 경고할 단어를 등록합니다. 쉼표(,)로 여러 개 가능.", "remove": "등록된 경고 단어 중 선택한 하나만 삭제합니다."},
+        "set": make_set_words("ban_words", "경고 단어", "🚨 **자동 경고 단어 추가 완료:**"),
+        "remove": make_remove_word("ban_words", "경고 단어"),
+        "check": make_check_words("ban_words", "경고 단어", "🚨"),
+        "reset": make_reset("ban_words", "경고 단어"),
     },
     "검열단어": {
         "cat": "경고", "label": "검열 단어", "store": "censor_words",
@@ -2593,11 +2604,11 @@ FEATURES = {
         "reset": make_reset("censor_words", "검열 단어"),
     },
     "경고": {
-        "cat": "경고", "desc": "멤버에게 경고 조치를 적용합니다. (타임아웃 + 전과 역할 부여)", "usage": "`멤버` `사유`",
+        "cat": "경고", "desc": "멤버에게 경고 조치를 적용합니다. (타임아웃 + 경고 역할 부여)", "usage": "`멤버` `사유`",
         "top": manual_punish_cb,
     },
     "경고삭제": {
-        "cat": "경고", "desc": "타임아웃을 풀고 전과 단계를 1범 감면하며, 삭제 사유를 로그에 기록합니다.", "usage": "`멤버` `사유`",
+        "cat": "경고", "desc": "타임아웃을 풀고 경고 단계를 1범 감면하며, 삭제 사유를 로그에 기록합니다.", "usage": "`멤버` `사유`",
         "top": clear_punish_cb,
     },
     "추방": {
@@ -2695,7 +2706,7 @@ def feature_has_saved_value(guild_id: int, key: str) -> bool:
     gs = GUILD_SETTINGS.get(guild_id, {})
     if key == "인증지급":
         return bool(gs.get("auth_role_ids", []))
-    if key == "제재단어":
+    if key == "경고단어":
         return bool(gs.get("ban_words", []))
     if key == "검열단어":
         return bool(gs.get("censor_words", []))
@@ -2722,12 +2733,12 @@ async def feature_autocomplete_for(interaction: discord.Interaction, current: st
     cur = current.lower()
     choices = []
     for key, feature in FEATURES.items():
-        if key not in enabled or verb not in feature or cur not in key.lower():
+        if (key not in enabled and key != "경고설정") or verb not in feature or cur not in key.lower():
             continue
         configured = feature_has_saved_value(interaction.guild.id, key) if interaction.guild else False
-        # 제재단어/검열단어는 누적 등록 기능이므로 이미 단어가 있어도 설정 목록에 계속 표시합니다.
+        # 경고단어/검열단어는 누적 등록 기능이므로 이미 단어가 있어도 설정 목록에 계속 표시합니다.
         # 그 외 설정 항목은 값이 있으면 중복 설정을 막기 위해 설정 목록에서 숨깁니다.
-        if verb == "set" and configured and key not in ("제재단어", "검열단어", "소리함"):
+        if verb == "set" and configured and key not in ("경고단어", "검열단어", "소리함"):
             continue
         if verb in ("remove", "reset") and not configured:
             continue
@@ -2831,13 +2842,38 @@ class SettingRoleSelect(discord.ui.RoleSelect):
         try: await interaction.delete_original_response()
         except discord.HTTPException: pass
 
+class WarningSettingsModal(discord.ui.Modal):
+    def __init__(self, guild_id: int):
+        super().__init__(title="경고 설정", timeout=300)
+        gs = GUILD_SETTINGS.get(guild_id, {})
+        self.max_input = discord.ui.TextInput(label="최대 누적 경고 (1~20)", default=str(gs.get("warning_max_count", 20)), required=True, max_length=2)
+        self.timeout_input = discord.ui.TextInput(label="경고 1회당 타임아웃 분 (0=없음)", default=str(gs.get("warning_timeout_minutes", 60)), required=True, max_length=5)
+        self.add_item(self.max_input)
+        self.add_item(self.timeout_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            max_count = int(self.max_input.value.strip())
+            timeout_minutes = int(self.timeout_input.value.strip())
+            if not 1 <= max_count <= 20 or not 0 <= timeout_minutes <= 40320:
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message("최대 경고는 1~20, 타임아웃은 0~40320분의 숫자로 입력해 주세요.", ephemeral=True, delete_after=5)
+            return
+        gs = get_gs(interaction.guild.id)
+        gs["warning_max_count"] = max_count
+        gs["warning_timeout_minutes"] = timeout_minutes
+        save_settings(GUILD_SETTINGS)
+        await interaction.response.send_message(f"✅ 경고 설정 저장 완료\n최대 누적: {max_count}회\n경고 1회당 타임아웃: {timeout_minutes}분\n최대 누적 도달 시 영구 추방됩니다.", ephemeral=True, delete_after=5)
+
+
 class SettingTextModal(discord.ui.Modal):
     def __init__(self, feature_key: str):
         self.feature_key = feature_key
         if feature_key == "인증메세지":
-            title = "인증 안내 문구 설정"
-            label = "인증방에 표시할 문구"
-            placeholder = "인증방에 표시할 문구를 입력하세요."
+            title = "인증 임베드 제목 및 내용 설정"
+            label = "제목 바로 아래에 표시할 기존 안내 문구"
+            placeholder = "인증방에 표시할 안내 문구를 입력하세요."
             max_length = 4000
         else:
             title = f"{feature_key} 설정"
@@ -2845,6 +2881,9 @@ class SettingTextModal(discord.ui.Modal):
             placeholder = "예: 단어1, 단어2, 단어3"
             max_length = 1000
         super().__init__(title=title, timeout=300)
+        if feature_key == "인증메세지":
+            self.title_input = discord.ui.TextInput(label="인증 임베드 제목", placeholder="예: 서버에 오신 것을 환영합니다!", required=True, max_length=256)
+            self.add_item(self.title_input)
         self.value_input = discord.ui.TextInput(label=label, placeholder=placeholder, style=discord.TextStyle.paragraph, required=True, max_length=max_length)
         self.add_item(self.value_input)
 
@@ -2856,9 +2895,10 @@ class SettingTextModal(discord.ui.Modal):
         gs = get_gs(interaction.guild.id)
         if self.feature_key == "인증메세지":
             gs["auth_form"] = value
-            result = "✅ 인증 안내 메세지를 저장했습니다."
+            gs["auth_title"] = self.title_input.value.strip()
+            result = "✅ 인증 임베드 제목과 안내 문구를 저장했습니다."
         else:
-            key = "ban_words" if self.feature_key == "제재단어" else "censor_words"
+            key = "ban_words" if self.feature_key == "경고단어" else "censor_words"
             words = gs.setdefault(key, [])
             added = [word.strip() for word in value.split(",") if word.strip()]
             if not added:
@@ -2879,11 +2919,13 @@ async def generic_set_cb(interaction: discord.Interaction, 기능: str):
     if not feature or "set" not in feature:
         await interaction.response.send_message("❌ 설정할 수 있는 기능을 목록에서 선택해 주세요.", ephemeral=True)
         return
-    if 기능 not in enabled_keys(interaction.guild.id):
+    if 기능 not in enabled_keys(interaction.guild.id) and 기능 != "경고설정":
         await interaction.response.send_message(f"❌ 먼저 `/활성화`에서 **{기능}** 기능을 활성화해 주세요.", ephemeral=True)
         return
     if 기능 == "소리함":
         await interaction.response.send_modal(SoriHamTitleModal(interaction.user.id))
+    elif 기능 == "경고설정":
+        await interaction.response.send_modal(WarningSettingsModal(interaction.guild.id))
     elif 기능 in ("인증방", "경고로그", "입장", "퇴장"):
         view = discord.ui.View(timeout=180)
         view.add_item(SettingChannelSelect(기능))
@@ -2901,7 +2943,7 @@ async def generic_set_cb(interaction: discord.Interaction, 기능: str):
         view = discord.ui.View(timeout=180)
         view.add_item(SettingRoleSelect(기능))
         await interaction.response.send_message("**인증지급** 설정: 아래에서 지급할 역할을 선택하세요.", view=view, ephemeral=True)
-    elif 기능 in ("인증메세지", "제재단어", "검열단어"):
+    elif 기능 in ("인증메세지", "경고단어", "검열단어"):
         await interaction.response.send_modal(SettingTextModal(기능))
     else:
         await interaction.response.send_message("❌ 이 항목은 설정 UI를 지원하지 않습니다.", ephemeral=True, delete_after=5)
@@ -2927,7 +2969,9 @@ async def generic_check_cb(interaction: discord.Interaction, 기능: str):
     guild = interaction.guild
     gs = GUILD_SETTINGS.get(guild.id, {})
 
-    if 기능 == "소리함":
+    if 기능 == "경고설정":
+        embed = _check_embed("경고설정", f"최대 누적 경고: **{gs.get('warning_max_count', 20)}회**\n경고 1회당 타임아웃: **{gs.get('warning_timeout_minutes', 60)}분**\n최대 누적 도달 시 영구 추방", True)
+    elif 기능 == "소리함":
         ch = guild.get_channel(gs.get("soriham_channel", 0))
         if ch:
             embed = _check_embed("소리함", f"제목: **{safe_text(gs.get('soriham_title','소리함'))}**\n안내 채널: {ch.mention}\n활성화 기능: {', '.join(gs.get('soriham_features', [])) or '없음'}", True)
@@ -2970,13 +3014,47 @@ async def generic_check_cb(interaction: discord.Interaction, 기능: str):
         embed = _check_embed(기능, "\n".join(r.mention for r in roles) if roles else "❌ 설정된 인증지급 역할이 없습니다.", bool(roles))
     elif 기능 == "인증메세지":
         form = str(gs.get("auth_form", "")).replace("\\n", "\n").strip()
-        embed = _check_embed(기능, form if form else "❌ 설정된 인증 안내 메세지가 없습니다.", bool(form))
-    elif 기능 in ("제재단어", "검열단어"):
-        words = [str(w) for w in gs.get("ban_words" if 기능 == "제재단어" else "censor_words", []) if str(w).strip()]
+        title = str(gs.get("auth_title", "인증 안내")).strip() or "인증 안내"
+        embed = _check_embed(기능, f"제목: **{safe_text(title)}**\n안내 문구: {form if form else '설정되지 않음'}", bool(form and title))
+    elif 기능 in ("경고단어", "검열단어"):
+        words = [str(w) for w in gs.get("ban_words" if 기능 == "경고단어" else "censor_words", []) if str(w).strip()]
         embed = _check_embed(기능, " ".join(f"`{w}`" for w in words) if words else f"❌ 등록된 {기능}가 없습니다.", bool(words))
     else:
         embed = _check_embed(기능, "이 기능은 별도 설정값이 없습니다.", True)
     await interaction.response.send_message(embed=embed, ephemeral=True, delete_after=5)
+
+class SoriHamTicketDeleteSelect(discord.ui.Select):
+    def __init__(self, channels):
+        options = []
+        for channel in channels[:25]:
+            meta = _ticket_meta(channel)
+            title = f"{channel.name}"
+            desc = f"{meta[1]} · 티켓 번호 {meta[2]}" if meta else "소리함 티켓"
+            options.append(discord.SelectOption(label=title[:100], value=str(channel.id), description=desc[:100]))
+        super().__init__(placeholder="삭제할 티켓 제목을 선택하세요", min_values=1, max_values=1, options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        channel = interaction.guild.get_channel(int(self.values[0]))
+        if channel is None or not _ticket_meta(channel):
+            await interaction.response.send_message("선택한 티켓을 찾을 수 없습니다.", ephemeral=True, delete_after=5)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            async for message in channel.history(limit=30, oldest_first=True):
+                if message.author == interaction.guild.me and message.embeds:
+                    await message.delete()
+                    break
+            await channel.delete(reason=f"{interaction.user}가 /제거 소리함에서 선택한 티켓 삭제")
+            await interaction.followup.send(f"🗑️ **{channel.name}** 티켓을 삭제했습니다.", ephemeral=True, delete_after=5)
+        except discord.HTTPException:
+            await interaction.followup.send("티켓 삭제에 실패했습니다. 봇의 채널 관리 권한을 확인해 주세요.", ephemeral=True, delete_after=5)
+
+
+class SoriHamTicketDeleteView(discord.ui.View):
+    def __init__(self, channels):
+        super().__init__(timeout=180)
+        self.add_item(SoriHamTicketDeleteSelect(channels))
+
 
 @app_commands.describe(기능="제거할 설정 항목을 선택하세요.", 값="단어 목록에서 특정 단어를 제거할 때 입력하세요. 비우면 목록 전체를 비웁니다.")
 @app_commands.autocomplete(기능=remove_feature_autocomplete)
@@ -2987,8 +3065,8 @@ async def generic_remove_cb(interaction: discord.Interaction, 기능: str, 값: 
     if "remove" not in f:
         await interaction.response.send_message("❌ 제거할 수 있는 항목을 목록에서 선택해 주세요.", ephemeral=True); return
     gs = GUILD_SETTINGS.get(interaction.guild.id, {}); store = f.get("store")
-    if 기능 in ("제재단어", "검열단어"):
-        key = "ban_words" if 기능 == "제재단어" else "censor_words"; words = gs.get(key, [])
+    if 기능 in ("경고단어", "검열단어"):
+        key = "ban_words" if 기능 == "경고단어" else "censor_words"; words = gs.get(key, [])
         if 값:
             if 값 not in words:
                 await interaction.response.send_message("❌ 해당 단어가 등록되어 있지 않습니다.", ephemeral=True); return
@@ -2996,6 +3074,10 @@ async def generic_remove_cb(interaction: discord.Interaction, 기능: str, 값: 
         else: gs[key] = []; result = f"🗑️ {기능} 목록을 비웠습니다."
     elif 기능 == "인증지급": gs["auth_role_ids"] = []; result = "🗑️ 인증지급 역할 목록을 비웠습니다."
     elif 기능 == "소리함" and gs.get("soriham_channel"):
+        open_tickets = [ch for ch in interaction.guild.text_channels if _ticket_meta(ch)]
+        if open_tickets:
+            await interaction.response.send_message("삭제할 티켓을 제목으로 선택해 주세요. 안내글과 설정은 유지됩니다.", view=SoriHamTicketDeleteView(open_tickets), ephemeral=True)
+            return
         ch = interaction.guild.get_channel(gs.get("soriham_channel"))
         mid = gs.get("soriham_panel_message")
         if ch and mid:
@@ -3264,12 +3346,11 @@ async def on_member_join(member: discord.Member):
         channel = guild.get_channel(gs.get("auth_channel", 0))
         form = str(gs.get("auth_form", "")).replace("\\n", "\n").strip()
         if channel and form:
-            title = form
-            embed = discord.Embed(title=title[:256], color=discord.Color.blurple(), timestamp=discord.utils.utcnow())
+            title = str(gs.get("auth_title", "인증 안내" )).strip() or "인증 안내"
+            embed = discord.Embed(title=title[:256], description=form[:4000], color=discord.Color.blurple(), timestamp=discord.utils.utcnow())
             embed.set_thumbnail(url=member.display_avatar.url)
             embed.add_field(name="들어온 유저", value=member.mention, inline=False)
-            embed.add_field(name="유저 ID", value=f"`{member.id}`", inline=True)
-            embed.add_field(name="계정 생성 연도", value=f"{member.created_at.year}년", inline=True)
+            embed.add_field(name="유저 ID", value=f"`{member.id}`", inline=False)
             try:
                 await channel.send(embed=embed)
             except discord.HTTPException as exc:
@@ -3281,10 +3362,16 @@ async def on_member_join(member: discord.Member):
         custom_message = str(gs.get("join_log_message", "")).strip()
         if log_channel and custom_message:
             text = custom_message.replace("\\n", "\n")
+            now = discord.utils.utcnow()
+            embed = discord.Embed(title="서버입장📥", description=text[:4000], color=discord.Color.green(), timestamp=now)
+            embed.set_thumbnail(url=member.display_avatar.url)
+            embed.add_field(name="계정생성", value=format_kst(member.created_at), inline=True)
+            embed.add_field(name="서버입장", value=format_kst(now), inline=True)
+            embed.add_field(name="들어온 유저", value=member.mention, inline=False)
             try:
-                await log_channel.send(text[:2000], allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
+                await log_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
             except discord.HTTPException as exc:
-                print(f"입장 메시지 전송 실패: {exc}")
+                print(f"입장 임베드 전송 실패: {exc}")
 
 @bot.event
 async def on_member_remove(member: discord.Member):
@@ -3296,12 +3383,18 @@ async def on_member_remove(member: discord.Member):
     custom_message = str(gs.get("leave_log_message", "")).strip()
     if log_channel and custom_message:
         text = custom_message.replace("\\n", "\n")
+        now = discord.utils.utcnow()
+        embed = discord.Embed(title="서버퇴장📤", description=text[:4000], color=discord.Color.red(), timestamp=now)
+        embed.set_thumbnail(url=member.display_avatar.url)
+        embed.add_field(name="계정생성", value=format_kst(member.created_at), inline=True)
+        embed.add_field(name="서버퇴장", value=format_kst(now), inline=True)
+        embed.add_field(name="나간사람", value=member.mention, inline=False)
         try:
-            await log_channel.send(text[:2000], allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False))
+            await log_channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
         except discord.HTTPException as exc:
-            print(f"퇴장 메시지 전송 실패: {exc}")
+            print(f"퇴장 임베드 전송 실패: {exc}")
 
-# ================= [ 실시간 제재/검열 단어 처리 ] =================
+# ================= [ 실시간 경고/검열 단어 처리 ] =================
 @bot.event
 async def on_message(message: discord.Message):
     if not message.guild or message.author.bot or not isinstance(message.author, discord.Member):
@@ -3312,16 +3405,16 @@ async def on_message(message: discord.Message):
 
     folded_content = content.casefold()
 
-    # 제재단어가 검열단어보다 우선합니다. 등록된 단어는 대소문자를 구분하지 않습니다.
+    # 경고단어가 검열단어보다 우선합니다. 등록된 단어는 대소문자를 구분하지 않습니다.
     ban_words = [str(word).strip() for word in settings.get("ban_words", []) if str(word).strip()]
-    if is_on(message.guild.id, "제재단어"):
+    if is_on(message.guild.id, "경고단어"):
         matched = next((word for word in ban_words if word.casefold() in folded_content), None)
         if matched is not None:
             try:
                 await message.delete()
             except discord.HTTPException as exc:
-                print(f"제재단어 메시지 삭제 실패: {exc}")
-            reason = f"자동 제재 단어 [{matched}] 포함 메시지 작성"
+                print(f"경고단어 메시지 삭제 실패: {exc}")
+            reason = f"자동 경고 단어 [{matched}] 포함 메시지 작성"
             await punish_user(
                 message.guild,
                 message.author,
