@@ -83,6 +83,9 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 
+# 현재 실행 세션에서 이미 서버별 명령어 동기화를 마친 서버
+_GUILD_COMMANDS_SYNCED = set()
+
 class NattoBot(commands.Bot):
     async def setup_hook(self):
         # 삭제된 기능(예: 서버청소)이 저장된 활성화 목록에 남아 있으면 정리합니다.
@@ -105,6 +108,7 @@ class NattoBot(commands.Bot):
             obj = register_guild_commands(gid)
             try:
                 await self.tree.sync(guild=obj)
+                _GUILD_COMMANDS_SYNCED.add(gid)
             except discord.HTTPException as exc:
                 print(f"서버 {gid} 명령어 권한 동기화 실패: {exc}")
 
@@ -3198,6 +3202,28 @@ def register_guild_commands(guild_id: int) -> discord.Object:
 async def refresh_guild_commands(guild: discord.Guild):
     obj = register_guild_commands(guild.id)
     await bot.tree.sync(guild=obj)
+    _GUILD_COMMANDS_SYNCED.add(guild.id)
+
+@bot.event
+async def on_ready():
+    # 설정 데이터 유무와 관계없이 봇이 들어가 있는 모든 서버에 명령어를 등록합니다.
+    for guild in bot.guilds:
+        if guild.id in _GUILD_COMMANDS_SYNCED:
+            continue
+        try:
+            await refresh_guild_commands(guild)
+            print(f"서버 {guild.id} 명령어 동기화 완료")
+        except discord.HTTPException as exc:
+            print(f"서버 {guild.id} 명령어 동기화 실패: {exc}")
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    # 새로 초대된 서버도 즉시 서버별 명령어를 등록합니다.
+    try:
+        await refresh_guild_commands(guild)
+        print(f"새 서버 {guild.id} 명령어 동기화 완료")
+    except discord.HTTPException as exc:
+        print(f"새 서버 {guild.id} 명령어 동기화 실패: {exc}")
 
 def activation_embed(keys: list) -> discord.Embed:
     embed = discord.Embed(title="✅ 활성화 완료", description="아래 명령어를 이제 사용할 수 있어요!", color=discord.Color.green())
