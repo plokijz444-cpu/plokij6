@@ -1061,6 +1061,10 @@ class ReportTargetSelect(discord.ui.UserSelect):
 
     async def callback(self, interaction: discord.Interaction):
         target = self.values[0]
+        if not hasattr(discord.ui, "FileUpload"):
+            print(f"❌ discord.py {discord.__version__} 은 사진 첨부 팝업을 지원하지 않습니다. 2.7 이상이 필요합니다.")
+            await interaction.response.send_message("❌ 봇 업데이트가 필요해 지금은 신고를 접수할 수 없습니다. 관리자에게 알려주세요.", ephemeral=True)
+            return
         await interaction.response.send_modal(ReportReasonModal(target.id))
 
 class ReportReasonModal(discord.ui.Modal):
@@ -1731,7 +1735,7 @@ async def on_ready():
             print(f"서버 {guild.id} 마음의소리 패널 확인 실패: {exc}")
     if not event_deadline_loop.is_running():
         event_deadline_loop.start()
-    print(f"✅ {bot.user} 로그인 완료")
+    print(f"✅ {bot.user} 로그인 완료 (discord.py {discord.__version__})")
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
