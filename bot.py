@@ -119,6 +119,7 @@ class NattoBot(commands.Bot):
     async def setup_hook(self):
         self.add_view(SoriHamOpenView())
         self.add_view(ReportDecisionView())
+        self.add_view(EventView())
         await self.tree.sync()
 
 bot = NattoBot(command_prefix="!", intents=intents)
@@ -918,20 +919,23 @@ async def stop_translation_cb(interaction: discord.Interaction):
 # ====================================================================
 # 📩 마음의소리 (문의 / 신고 통합 접수창구)
 # ====================================================================
-def _soriham_overwrites(guild: discord.Guild, owner: discord.Member, *, hide_target: discord.Member = None):
+def _soriham_overwrites(guild: discord.Guild, owner: discord.Member = None, *, hidden: tuple = ()):
     me = guild.me
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
-        owner: _grantable(me.guild_permissions, *_VIEWER_PERMS),
         me: _grantable(me.guild_permissions, "view_channel", "send_messages", "read_message_history",
                        "embed_links", "manage_channels", "manage_messages", "attach_files", "mention_everyone"),
     }
+    if owner is not None:
+        overwrites[owner] = _grantable(me.guild_permissions, *_VIEWER_PERMS)
     for rid in SORIHAM_STAFF_ROLE_IDS:
         role = guild.get_role(rid)
         if role and not role.is_default():
             overwrites[role] = _grantable(me.guild_permissions, *_VIEWER_PERMS)
-    if hide_target is not None:
-        overwrites[hide_target] = discord.PermissionOverwrite(view_channel=False)
+    # 멤버 개별 차단은 담당 역할 허용보다 우선합니다. (봇 자신은 제외)
+    for member in hidden:
+        if member is not None and member.id != me.id:
+            overwrites[member] = discord.PermissionOverwrite(view_channel=False)
     return overwrites
 
 def _is_soriham_staff(interaction: discord.Interaction) -> bool:
@@ -1000,6 +1004,7 @@ async def open_soriham_inquiry(interaction: discord.Interaction):
             return
         gs["soriham_count"] = number
         save_settings(GUILD_SETTINGS)
+    await interaction.followup.send(f"✅ 문의 티켓을 열었습니다: {channel.mention}", ephemeral=True, delete_after=15)
     if panel_channel:
         try:
             await channel.move(after=panel_channel, reason="마음의소리 안내 채널 아래에 배치")
@@ -1010,13 +1015,12 @@ async def open_soriham_inquiry(interaction: discord.Interaction):
         description=f"{owner.mention}님,\n문의하실 내용을 편하게 남겨주세요.\n\n{SORIHAM_WAIT_TEXT}",
         color=discord.Color.blurple(), timestamp=discord.utils.utcnow(),
     )
-    staff_mentions = " ".join(f"<@&{rid}>" for rid in SORIHAM_STAFF_ROLE_IDS)
     try:
-        await channel.send(content=f"-# {staff_mentions}", embed=embed, view=SoriHamCloseView(),
-                            allowed_mentions=discord.AllowedMentions(roles=True))
-    except discord.HTTPException:
-        pass
-    await interaction.followup.send(f"✅ 문의 티켓이 열렸어요: {channel.mention}", ephemeral=True, delete_after=5)
+        # 비공개 채널의 @everyone 은 그 채널을 볼 수 있는 사람에게만 알림이 갑니다.
+        await channel.send(content="@everyone", embed=embed, view=SoriHamCloseView(),
+                            allowed_mentions=discord.AllowedMentions(everyone=True))
+    except discord.HTTPException as exc:
+        print(f"문의 임베드 전송 실패: {exc}")
 
 class SoriHamKindSelect(discord.ui.Select):
     def __init__(self):
@@ -1061,39 +1065,59 @@ class ReportTargetSelect(discord.ui.UserSelect):
 
 class ReportReasonModal(discord.ui.Modal):
     def __init__(self, target_id: int):
-        super().__init__(title="신고 사유 작성", timeout=600)
+        super().__init__(title="신고 접수", timeout=600)
         self.target_id = target_id
         self.reason_input = discord.ui.TextInput(
-            label="어떤 잘못을 했나요?", style=discord.TextStyle.paragraph, required=True, max_length=900,
+            style=discord.TextStyle.paragraph, required=True, max_length=900,
             placeholder="언제, 어떤 일이 있었는지 구체적으로 적어주세요.",
         )
-        self.add_item(self.reason_input)
+        self.file_input = discord.ui.FileUpload(required=False, min_values=0, max_values=4)
+        self.add_item(discord.ui.Label(text="어떤 잘못을 했나요?", component=self.reason_input))
+        self.add_item(discord.ui.Label(text="증거 사진 (선택, 최대 4개)", component=self.file_input))
 
     async def on_submit(self, interaction: discord.Interaction):
-        reason = self.reason_input.value.strip()
-        await create_report_room(interaction, self.target_id, reason)
+        await create_report_room(interaction, self.target_id, self.reason_input.value.strip(), list(self.file_input.values))
 
-async def create_report_room(interaction: discord.Interaction, target_id: int, reason: str):
+async def create_report_room(interaction: discord.Interaction, target_id: int, reason: str, attachments: list):
     guild = interaction.guild
     reporter = interaction.user
     target = guild.get_member(target_id)
     target_display = target.mention if target else f"<@{target_id}>"
 
     await interaction.response.defer(ephemeral=True, thinking=True)
+
+    # 첨부파일은 먼저 내려받아 신고방에 다시 올립니다. (파일명은 임베드에서 쓸 수 있게 영문으로 변경)
+    files, image_names = [], []
+    for index, attachment in enumerate(attachments, start=1):
+        ext = os.path.splitext(attachment.filename)[1].lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+            ext = ""
+        name = f"evidence{index}{ext}"
+        try:
+            if attachment.size > guild.filesize_limit:
+                raise ValueError("서버 업로드 용량 제한 초과")
+            files.append(discord.File(io.BytesIO(await attachment.read()), filename=name))
+        except (discord.HTTPException, ValueError) as exc:
+            await interaction.followup.send(f"❌ 첨부파일을 처리하지 못해 접수를 중단했습니다. 다시 신고해 주세요. ({exc})", ephemeral=True)
+            return
+        if (attachment.content_type or "").startswith("image/") and ext in (".png", ".jpg", ".jpeg", ".gif", ".webp"):
+            image_names.append(name)
+
     panel_channel = guild.get_channel(SORIHAM_CHANNEL_ID)
     category = panel_channel.category if panel_channel else None
 
     async with get_lock(guild.id):
         gs = get_gs(guild.id)
         number = int(gs.get("report_count", 0)) + 1
-        overwrites = _soriham_overwrites(guild, reporter, hide_target=target)
+        # 신고방은 담당자만 볼 수 있습니다. 제보자와 신고 대상자는 차단합니다.
+        overwrites = _soriham_overwrites(guild, hidden=(reporter, target))
         try:
             channel = await guild.create_text_channel(
                 name=f"신고함-{number:03d}", category=category, overwrites=overwrites,
-                topic=f"신고방 | report:{reporter.id}:{target_id}", reason=f"신고함: {reporter} 님이 신고를 접수했습니다.",
+                topic=f"신고방 | report:{reporter.id}:{target_id}", reason="신고함: 새 신고 접수",
             )
         except discord.HTTPException as exc:
-            await interaction.followup.send(f"❌ 신고방을 만들지 못했습니다. ({exc})", ephemeral=True, delete_after=5)
+            await interaction.followup.send(f"❌ 신고를 접수하지 못했습니다. ({exc})", ephemeral=True)
             return
         gs["report_count"] = number
         save_settings(GUILD_SETTINGS)
@@ -1104,42 +1128,33 @@ async def create_report_room(interaction: discord.Interaction, target_id: int, r
         except (discord.HTTPException, ValueError, TypeError):
             pass
 
-    await interaction.followup.send(f"✅ 신고가 접수되었습니다: {channel.mention}", ephemeral=True, delete_after=5)
-
-    prompt = await channel.send(
-        f"{reporter.mention}님, 증거 사진이 있다면 **10분 안에 이 채널에 첨부**해서 보내주세요.\n없다면 `없음` 이라고 입력해 주세요."
-    )
-
-    evidence_urls = []
-    try:
-        def _check(m):
-            return m.channel.id == channel.id and m.author.id == reporter.id
-        msg = await bot.wait_for("message", check=_check, timeout=600)
-        evidence_urls = [a.url for a in msg.attachments]
-    except asyncio.TimeoutError:
-        pass
-
-    try:
-        await prompt.delete()
-    except discord.HTTPException:
-        pass
-
-    embed = discord.Embed(title=f"{reporter.mention}의 신고", color=discord.Color.red(), timestamp=discord.utils.utcnow())
+    embed = discord.Embed(title="🚨 신고 접수", url=channel.jump_url, color=discord.Color.red(), timestamp=discord.utils.utcnow())
     embed.description = safe_text(reason)[:4000]
     embed.add_field(name="신고자", value=reporter.mention, inline=True)
     embed.add_field(name="신고 대상자", value=target_display, inline=True)
-    if evidence_urls:
-        embed.set_image(url=evidence_urls[0])
-        if len(evidence_urls) > 1:
-            embed.add_field(name="추가 증거 사진", value="\n".join(evidence_urls[1:5]), inline=False)
     embed.set_footer(text="아래 버튼으로 신고를 수락하거나 기각해 주세요.")
+    embeds = [embed]
+    if image_names:
+        embed.set_image(url=f"attachment://{image_names[0]}")
+        # 같은 url 을 가진 임베드는 한 묶음(사진 모음)으로 보입니다.
+        for name in image_names[1:]:
+            extra = discord.Embed(url=channel.jump_url)
+            extra.set_image(url=f"attachment://{name}")
+            embeds.append(extra)
 
-    staff_mentions = " ".join(f"<@&{rid}>" for rid in SORIHAM_STAFF_ROLE_IDS)
     try:
-        await channel.send(content=f"-# @everyone {staff_mentions}", embed=embed, view=ReportDecisionView(),
-                            allowed_mentions=discord.AllowedMentions(everyone=True, roles=True))
+        await channel.send(content="@everyone", embeds=embeds, files=files, view=ReportDecisionView(),
+                            allowed_mentions=discord.AllowedMentions(everyone=True))
     except discord.HTTPException as exc:
         print(f"신고 임베드 전송 실패: {exc}")
+        try:
+            await channel.delete(reason="신고 임베드 전송 실패")
+        except discord.HTTPException:
+            pass
+        await interaction.followup.send("❌ 신고를 접수하지 못했습니다. 잠시 후 다시 시도해 주세요.", ephemeral=True)
+        return
+
+    await interaction.followup.send("✅ 신고가 완료되었습니다.", ephemeral=True)
 
 _DECIDING_REPORTS = set()
 
@@ -1166,9 +1181,10 @@ async def _report_decide(interaction: discord.Interaction, accept: bool):
         reporter = guild.get_member(reporter_id)
         target = guild.get_member(target_id)
 
+        warned = False
         if accept:
             if target is not None:
-                await punish_user(guild, target, reason, f"신고 승인 ({interaction.user.name})")
+                warned = await punish_user(guild, target, reason, f"신고 승인 ({interaction.user.name})")
             dm_embed = discord.Embed(title="신고수락", description=reason, color=discord.Color.green(), timestamp=discord.utils.utcnow())
             dm_embed.add_field(name="신고자", value=reporter.mention if reporter else f"<@{reporter_id}>", inline=True)
             dm_embed.add_field(name="신고 대상자", value=target.mention if target else f"<@{target_id}>", inline=True)
@@ -1191,7 +1207,12 @@ async def _report_decide(interaction: discord.Interaction, accept: bool):
         except discord.HTTPException:
             pass
 
-        result_text = "✅ 신고가 **수락**되어 경고가 적용되고 신고자에게 DM을 보냈습니다. 5초 후 채널이 닫힙니다." if accept else "❌ 신고가 **기각**되어 신고자에게 DM을 보냈습니다. 5초 후 채널이 닫힙니다."
+        if not accept:
+            result_text = "❌ 신고가 **기각**되었습니다. 5초 후 채널이 닫힙니다."
+        elif warned:
+            result_text = "✅ 신고가 **수락**되어 경고가 적용되었습니다. 5초 후 채널이 닫힙니다."
+        else:
+            result_text = "⚠️ 신고는 **수락**되었지만 경고는 적용되지 않았습니다. (대상자 퇴장 또는 봇 권한 부족) 5초 후 채널이 닫힙니다."
         await channel.send(result_text, allowed_mentions=discord.AllowedMentions.none())
         await asyncio.sleep(5)
         try:
@@ -1216,69 +1237,179 @@ class ReportDecisionView(discord.ui.View):
 # ====================================================================
 # 🎉 이벤트
 # ====================================================================
-def _parse_event_deadline(raw: str) -> datetime.datetime:
-    """'2026-12-31 23:59' 또는 '2026년 12월 31일 23시 59분' 형태를 모두 허용합니다."""
-    raw = raw.strip()
-    try:
-        return datetime.datetime.strptime(raw, "%Y-%m-%d %H:%M").replace(tzinfo=KST)
-    except ValueError:
-        pass
-    nums = [int(n) for n in re.findall(r"\d+", raw)]
-    if len(nums) >= 5:
-        year, month, day, hour, minute = nums[:5]
-        return datetime.datetime(year, month, day, hour, minute, tzinfo=KST)
-    raise ValueError("만료일 형식을 인식할 수 없습니다. 예) 2026-12-31 23:59")
+def find_event(guild_id: int, message_id: int):
+    """진행 중이거나 종료된 이벤트를 공지 메시지 ID로 찾습니다."""
+    gs = get_gs(guild_id)
+    active = gs.get("active_event")
+    if active and active.get("message_id") == message_id:
+        return active
+    return gs.get("ended_events", {}).get(str(message_id))
+
+def event_ranking(event: dict) -> list:
+    """[(등수, 유저ID, 점수)] 를 점수 높은 순으로 돌려줍니다. 동점은 같은 등수입니다."""
+    scores = event.get("scores", {})
+    user_ids = {int(uid) for uid in event.get("participants", [])} | {int(uid) for uid in scores}
+    ordered = sorted(user_ids, key=lambda uid: (-scores.get(str(uid), 0), uid))
+    ranking, rank, previous = [], 0, None
+    for position, uid in enumerate(ordered, start=1):
+        score = scores.get(str(uid), 0)
+        if score != previous:
+            rank, previous = position, score
+        ranking.append((rank, uid, score))
+    return ranking
+
+def rank_line(rank: int, uid: int, score: int) -> str:
+    medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, "▫️")
+    return f"{medal} **{rank}등** <@{uid}> — {score}점"
+
+def split_lines(lines: list, limit: int = 3800) -> list:
+    """긴 목록을 임베드 글자 수 제한에 맞게 나눕니다."""
+    chunks, current = [], ""
+    for line in lines:
+        if current and len(current) + len(line) + 1 > limit:
+            chunks.append(current)
+            current = ""
+        current += ("\n" if current else "") + line
+    if current:
+        chunks.append(current)
+    return chunks
+
+class EventView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="참가하기", emoji="✅", style=discord.ButtonStyle.success, custom_id="natto:event:join")
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = find_event(interaction.guild.id, interaction.message.id)
+        if (not event or event.get("ended")
+                or discord.utils.utcnow() >= datetime.datetime.fromisoformat(event["deadline"])):
+            await interaction.response.send_message("⏰ 이벤트 참가 기간이 만료되었어요", ephemeral=True)
+            return
+        participants = event.setdefault("participants", [])
+        if interaction.user.id in participants:
+            await interaction.response.send_message("이미 참가하셨어요!", ephemeral=True)
+            return
+        participants.append(interaction.user.id)
+        save_settings(GUILD_SETTINGS)
+        await interaction.response.send_message("✅ 이벤트에 참가했어요!", ephemeral=True)
+
+    @discord.ui.button(label="점수보기", emoji="🏆", style=discord.ButtonStyle.primary, custom_id="natto:event:score")
+    async def score(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = find_event(interaction.guild.id, interaction.message.id)
+        if not event:
+            await interaction.response.send_message("❌ 이벤트 정보를 찾을 수 없습니다.", ephemeral=True)
+            return
+        ranking = event_ranking(event)
+        if not ranking:
+            await interaction.response.send_message("아직 참가자와 점수가 없어요.", ephemeral=True)
+            return
+        top = [rank_line(*row) for row in ranking if row[0] <= 3]
+        others = [rank_line(*row) for row in ranking if row[0] > 3]
+        lines = ["**[ TOP 3 ]**", *top]
+        if others:
+            lines += ["", "**[ 그 외 ]**", *others]
+        for index, chunk in enumerate(split_lines(lines)):
+            embed = discord.Embed(title="🏆 점수 현황" if index == 0 else None, description=chunk, color=discord.Color.gold())
+            if index == 0:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+            else:
+                await interaction.followup.send(embed=embed, ephemeral=True)
 
 class EventCreateModal(discord.ui.Modal):
-    def __init__(self):
+    def __init__(self, deadline: datetime.datetime):
         super().__init__(title="이벤트 생성", timeout=600)
+        self.deadline = deadline
         self.title_input = discord.ui.TextInput(label="이벤트 제목", max_length=200, required=True)
         self.content_input = discord.ui.TextInput(label="이벤트 내용 (무엇을, 어떻게, 얼마나)", style=discord.TextStyle.paragraph, max_length=1500, required=True)
-        self.deadline_input = discord.ui.TextInput(label="이벤트 만료일 (예: 2026-12-31 23:59)", max_length=50, required=True)
         self.prize_input = discord.ui.TextInput(label="이벤트 경품", max_length=200, required=True)
-        for item in (self.title_input, self.content_input, self.deadline_input, self.prize_input):
+        for item in (self.title_input, self.content_input, self.prize_input):
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
-        try:
-            deadline = _parse_event_deadline(self.deadline_input.value)
-        except ValueError as exc:
-            await interaction.response.send_message(f"❌ {exc}", ephemeral=True)
+        gs = get_gs(interaction.guild.id)
+        if gs.get("active_event"):
+            await interaction.response.send_message("❌ 이미 진행 중인 이벤트가 있습니다. `/이벤트종료` 후 만들어 주세요.", ephemeral=True)
             return
         channel = interaction.guild.get_channel(EVENT_CHANNEL_ID)
         if channel is None:
             await interaction.response.send_message("❌ 이벤트 채널을 찾을 수 없습니다.", ephemeral=True)
             return
+        await interaction.response.defer(ephemeral=True)
         embed = discord.Embed(title=self.title_input.value.strip(), description=self.content_input.value.strip(), color=discord.Color.gold(), timestamp=discord.utils.utcnow())
-        embed.add_field(name="⏰ 만료일", value=format_kst(deadline), inline=False)
+        embed.add_field(name="⏰ 만료일", value=format_kst(self.deadline), inline=False)
         embed.add_field(name="🎁 **이벤트 경품**", value=f"**{self.prize_input.value.strip()}**", inline=False)
-        embed.set_footer(text="✅ 반응을 남기면 참가됩니다!")
+        embed.set_footer(text="✅ 참가하기 버튼을 누르면 참가됩니다!")
         try:
-            message = await channel.send(embed=embed)
-            await message.add_reaction("✅")
+            message = await channel.send(embed=embed, view=EventView())
         except discord.HTTPException as exc:
-            await interaction.response.send_message(f"❌ 이벤트 공지를 올리지 못했습니다: {exc}", ephemeral=True)
+            await interaction.followup.send(f"❌ 이벤트 공지를 올리지 못했습니다: {exc}", ephemeral=True)
             return
-        gs = get_gs(interaction.guild.id)
         gs["active_event"] = {
-            "message_id": message.id, "channel_id": channel.id, "deadline": deadline.isoformat(),
+            "message_id": message.id, "channel_id": channel.id, "deadline": self.deadline.isoformat(),
             "prize": self.prize_input.value.strip(), "title": self.title_input.value.strip(),
-            "announced": False, "participants": [],
+            "announced": False, "participants": [], "scores": {},
         }
         save_settings(GUILD_SETTINGS)
-        await interaction.response.send_message(f"✅ 이벤트가 등록되었습니다: {message.jump_url}", ephemeral=True)
+        await interaction.followup.send(f"✅ 이벤트가 등록되었습니다: {message.jump_url}", ephemeral=True)
+
+@app_commands.describe(년="만료 연도 (예: 2026)", 월="만료 월 (1~12)", 일="만료 일 (1~31)", 시="만료 시 (0~23)", 분="만료 분 (0~59)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@admin_only
+async def event_create_cb(interaction: discord.Interaction,
+                          년: app_commands.Range[int, 2026, 2100], 월: app_commands.Range[int, 1, 12],
+                          일: app_commands.Range[int, 1, 31], 시: app_commands.Range[int, 0, 23],
+                          분: app_commands.Range[int, 0, 59]):
+    try:
+        deadline = datetime.datetime(년, 월, 일, 시, 분, tzinfo=KST)
+    except ValueError:
+        await interaction.response.send_message(f"❌ {년}년 {월}월에는 {일}일이 없습니다.", ephemeral=True)
+        return
+    if deadline <= discord.utils.utcnow():
+        await interaction.response.send_message("❌ 만료일이 이미 지난 시간입니다.", ephemeral=True)
+        return
+    if get_gs(interaction.guild.id).get("active_event"):
+        await interaction.response.send_message("❌ 이미 진행 중인 이벤트가 있습니다. `/이벤트종료` 후 만들어 주세요.", ephemeral=True)
+        return
+    await interaction.response.send_modal(EventCreateModal(deadline))
+
+async def _change_score(interaction: discord.Interaction, member: discord.Member, delta: int):
+    event = get_gs(interaction.guild.id).get("active_event")
+    if not event:
+        await interaction.response.send_message("❌ 현재 진행 중인 이벤트가 없습니다.", ephemeral=True)
+        return
+    if member.bot:
+        await interaction.response.send_message("❌ 봇에게는 점수를 줄 수 없습니다.", ephemeral=True)
+        return
+    scores = event.setdefault("scores", {})
+    before = scores.get(str(member.id), 0)
+    after = max(0, before + delta)
+    scores[str(member.id)] = after
+    save_settings(GUILD_SETTINGS)
+    action = "지급" if delta > 0 else "제거"
+    await interaction.response.send_message(
+        f"✅ {member.mention}님 점수 {abs(after - before)}점 {action} (총 **{after}점**)",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+@app_commands.describe(사용자="점수를 지급할 사용자", 점수="지급할 점수")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@admin_only
+async def score_add_cb(interaction: discord.Interaction, 사용자: discord.Member, 점수: app_commands.Range[int, 1, 1000000]):
+    await _change_score(interaction, 사용자, 점수)
+
+@app_commands.describe(사용자="점수를 제거할 사용자", 점수="제거할 점수")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@admin_only
+async def score_remove_cb(interaction: discord.Interaction, 사용자: discord.Member, 점수: app_commands.Range[int, 1, 1000000]):
+    await _change_score(interaction, 사용자, -점수)
 
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 @admin_only
-async def event_create_cb(interaction: discord.Interaction):
-    await interaction.response.send_modal(EventCreateModal())
-
-@app_commands.describe(당첨자="이벤트 당첨자를 선택하세요.")
-@app_commands.default_permissions(administrator=True)
-@app_commands.guild_only()
-@admin_only
-async def event_end_cb(interaction: discord.Interaction, 당첨자: discord.Member):
+async def event_end_cb(interaction: discord.Interaction):
     gs = get_gs(interaction.guild.id)
     event = gs.get("active_event")
     if not event:
@@ -1293,57 +1424,57 @@ async def event_end_cb(interaction: discord.Interaction, 당첨자: discord.Memb
         original = await channel.fetch_message(event["message_id"])
     except discord.HTTPException:
         original = None
-    embed = discord.Embed(title="이벤트 종료", color=discord.Color.purple(), timestamp=discord.utils.utcnow())
-    embed.add_field(name="🏆 이벤트 당첨자", value=당첨자.mention, inline=False)
-    embed.add_field(name="🎁 **이벤트 경품**", value=f"**{event['prize']}**", inline=False)
+
+    # 전송 중에 참가/점수가 바뀌지 않도록 먼저 종료 상태로 옮깁니다.
+    gs.pop("active_event", None)
+    event["ended"] = True
+    gs.setdefault("ended_events", {})[str(event["message_id"])] = event
+    save_settings(GUILD_SETTINGS)
+
+    lines = [rank_line(*row) for row in event_ranking(event)] or ["참여자가 없습니다."]
+    chunks = split_lines(lines)
     try:
-        if original is not None:
-            await original.reply(embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
-        else:
-            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
+        for index, chunk in enumerate(chunks):
+            embed = discord.Embed(title="이벤트 종료 · 최종 순위" if index == 0 else None, description=chunk, color=discord.Color.purple())
+            if index == len(chunks) - 1:
+                embed.add_field(name="🎁 **이벤트 경품**", value=f"**{event['prize']}**", inline=False)
+            if original is not None:
+                await original.reply(embed=embed, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            else:
+                await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as exc:
+        gs.get("ended_events", {}).pop(str(event["message_id"]), None)
+        event.pop("ended", None)
+        gs["active_event"] = event
+        save_settings(GUILD_SETTINGS)
         await interaction.followup.send(f"❌ 종료 공지를 올리지 못했습니다: {exc}", ephemeral=True)
         return
-    gs.pop("active_event", None)
-    save_settings(GUILD_SETTINGS)
     await interaction.followup.send("✅ 이벤트를 종료했습니다.", ephemeral=True)
 
 @tasks.loop(minutes=1)
 async def event_deadline_loop():
     for guild in list(bot.guilds):
-        gs = GUILD_SETTINGS.get(guild.id, {})
-        event = gs.get("active_event")
+        event = GUILD_SETTINGS.get(guild.id, {}).get("active_event")
         if not event or event.get("announced"):
             continue
         try:
             deadline = datetime.datetime.fromisoformat(event["deadline"])
-        except ValueError:
-            continue
-        if discord.utils.utcnow().astimezone(KST) < deadline:
-            continue
-        channel = guild.get_channel(event["channel_id"])
-        if channel is None:
-            continue
-        try:
-            message = await channel.fetch_message(event["message_id"])
-        except discord.HTTPException:
-            continue
-        participants = []
-        for reaction in message.reactions:
-            if str(reaction.emoji) != "✅":
+            if discord.utils.utcnow() < deadline:
                 continue
-            async for user in reaction.users():
-                if not user.bot and user.id not in participants:
-                    participants.append(user.id)
-        embed = discord.Embed(title="이벤트 참여자", color=discord.Color.blue(), timestamp=discord.utils.utcnow())
-        embed.add_field(name="참여자", value=" ".join(f"<@{uid}>" for uid in participants) or "참여자가 없습니다.", inline=False)
-        try:
-            await message.reply(embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
-        except discord.HTTPException:
-            pass
-        event["announced"] = True
-        event["participants"] = participants
-        save_settings(GUILD_SETTINGS)
+            channel = guild.get_channel(event["channel_id"])
+            if channel is None:
+                continue
+            message = await channel.fetch_message(event["message_id"])
+            participants = event.get("participants", [])
+            chunks = split_lines([f"<@{uid}>" for uid in participants]) or ["참여자가 없습니다."]
+            for index, chunk in enumerate(chunks):
+                embed = discord.Embed(title=f"이벤트 참여자 · 총 {len(participants)}명" if index == 0 else None,
+                                      description=chunk, color=discord.Color.blue())
+                await message.reply(embed=embed, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+            event["announced"] = True
+            save_settings(GUILD_SETTINGS)
+        except (ValueError, discord.HTTPException) as exc:
+            print(f"이벤트 만료 처리 실패: {exc}")
 
 # ====================================================================
 # 📖 가이드 (관리자용 전체설명 / 멤버용 번역가이드, 두 채널에 고정 게시)
@@ -1399,7 +1530,7 @@ def build_admin_guide_embed() -> discord.Embed:
         value=(
             f"<#{SORIHAM_CHANNEL_ID}>의 **{SORIHAM_TITLE} 열기** 버튼으로 문의/신고를 접수합니다.\n"
             "문의 → 번호가 올라가는 비공개 티켓 생성.\n"
-            "신고 → 대상자 선택(제한 없음) → 사유 작성 → 증거 사진 첨부 → 신고함-00N 방 생성 → 담당 역할에게 알림 → 신고수락/신고기각 처리 → 신고자에게 DM.\n"
+            "신고 → 대상자 선택 → 팝업에서 사유 작성 + 증거 사진 첨부 → 담당자 전용 신고함-00N 방 생성 → 신고수락/신고기각 처리 → 신고자에게 DM.\n"
             "신고수락 시 자동으로 경고가 적용됩니다."
         ),
         inline=False,
@@ -1412,9 +1543,11 @@ def build_admin_guide_embed() -> discord.Embed:
     embed.add_field(
         name="🎉 이벤트",
         value=(
-            f"`/이벤트` — 제목/내용/만료일/경품을 입력하면 <#{EVENT_CHANNEL_ID}>에 공지되고 ✅ 반응으로 참가를 받습니다.\n"
-            "만료일이 지나면 자동으로 참여자 명단이 올라옵니다.\n"
-            "`/이벤트종료 당첨자` 로 당첨자와 경품을 발표합니다."
+            f"`/이벤트 년 월 일 시 분` — 제목/내용/경품을 입력하면 <#{EVENT_CHANNEL_ID}>에 공지됩니다.\n"
+            "참가는 ✅ 참가하기 버튼, 순위 확인은 🏆 점수보기 버튼.\n"
+            "`/점수지급 사용자 점수`, `/점수제거 사용자 점수`\n"
+            "만료일이 지나면 참여자 명단이 올라옵니다.\n"
+            "`/이벤트종료` 로 최종 순위와 경품을 안내합니다."
         ),
         inline=False,
     )
@@ -1581,8 +1714,10 @@ _reg("추방해제", "차단된 유저 목록에서 선택해 차단을 해제�
 _reg("청소", "현재 채널을 동일 설정으로 새로 만들어 메시지를 비웁니다.", clean_channel_cb, admin=True)
 _reg("역할지급", "선택한 멤버에게 역할을 지급합니다.", give_role_cb)
 _reg("가이드", "관리자/멤버용 나또봇 가이드를 각 채널에 갱신합니다.", guide_cb, admin=True)
-_reg("이벤트", "이벤트를 생성합니다.", event_create_cb, admin=True)
-_reg("이벤트종료", "진행 중인 이벤트를 종료하고 당첨자를 발표합니다.", event_end_cb, admin=True)
+_reg("이벤트", "만료일(년 월 일 시 분)을 입력해 이벤트를 생성합니다.", event_create_cb, admin=True)
+_reg("점수지급", "진행 중인 이벤트의 점수를 지급합니다.", score_add_cb, admin=True)
+_reg("점수제거", "진행 중인 이벤트의 점수를 제거합니다.", score_remove_cb, admin=True)
+_reg("이벤트종료", "진행 중인 이벤트를 종료하고 최종 순위를 발표합니다.", event_end_cb, admin=True)
 
 class NattoBotReady:
     pass
