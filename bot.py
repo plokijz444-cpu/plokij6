@@ -51,16 +51,14 @@ REQUEST_CHANNEL_ID = 1575103272040276089         # ﹙💌﹚∶채널요청함
 # ---- 버전 / 패치 노트 ----
 # 코드를 고칠 때마다 아래 두 값을 바꿔 주세요. 버전이 바뀌면 패치 노트와 가이드가 자동으로 새로 올라갑니다.
 #   큰 업데이트: 1.0 → 2.0 / 작은 업데이트: 1.0 → 1.1 / 버그·패치: 1.0 → 1.0.1
-BOT_VERSION = "1.0"
+BOT_VERSION = "1.1"
 PATCH_NOTES = [
-    "🔊 TTS 추가: `/tts시작`, `/tts종료` (한글·영어 읽기)",
-    "📩 마음의소리 버튼 정리, 티켓을 안내 채널 바로 아래에 생성",
-    "🙋 티켓에 `닫기 요청` 버튼 추가",
-    "💌 채널요청함 추가",
-    "🎉 이벤트 팝업에서 만료 날짜·시간 선택, 참가하기·점수보기 버튼",
-    "🏆 `/점수지급`, `/점수제거`, `/이벤트종료` 순위 발표",
-    "🚨 신고 팝업에서 사진 첨부, 신고함은 담당자 전용",
-    "📖 패치할 때 가이드 자동 갱신 (`/가이드` 명령어 삭제)",
+    "🔊 TTS 소리가 안 나던 문제 수정",
+    "📩 마음의소리·채널요청함 티켓의 위치, 안내 임베드, 에브리원 알림 수정",
+    "🎉 이벤트 만료 날짜·시간을 직접 입력 (분 단위, 날짜 제한 없음)",
+    "🙅 이벤트에 `참가취소`, `참가현황` 버튼 추가",
+    "👋 인증방 인사에 닉네임 표시",
+    "📖 TTS 사용 설명 정리",
 ]
 
 REQUEST_TITLE = "﹙💌﹚∶채널요청함"
@@ -175,6 +173,14 @@ def safe_text(text: str) -> str:
 
 admin_only = app_commands.checks.has_permissions(administrator=True)
 
+async def send_temp(interaction: discord.Interaction, content: str, *, delete_after: float = 5, **kwargs):
+    """followup 메시지를 보내고 잠시 뒤 지웁니다. (followup.send 는 delete_after 를 지원하지 않습니다)"""
+    message = await interaction.followup.send(content, wait=True, **kwargs)
+    try:
+        await message.delete(delay=delete_after)
+    except discord.HTTPException:
+        pass
+
 # ---------- ✅/❌ 확인 버튼 ----------
 CONFIRM_TIMEOUT = 60
 
@@ -221,12 +227,12 @@ async def confirm_by_reaction(interaction: discord.Interaction, warn_text: str, 
         return True
     if view.value is False:
         try:
-            await interaction.followup.send(f"🚫 **{action}**{josa(action, '이', '가')} 취소되었습니다.", ephemeral=True, delete_after=5)
+            await send_temp(interaction, f"🚫 **{action}**{josa(action, '이', '가')} 취소되었습니다.", ephemeral=True, delete_after=5)
         except discord.HTTPException:
             pass
         return False
     try:
-        await interaction.followup.send(f"⏰ 시간 초과로 **{action}**{josa(action, '이', '가')} 취소되었습니다.", ephemeral=True, delete_after=5)
+        await send_temp(interaction, f"⏰ 시간 초과로 **{action}**{josa(action, '이', '가')} 취소되었습니다.", ephemeral=True, delete_after=5)
     except discord.HTTPException:
         pass
     return False
@@ -318,13 +324,13 @@ async def manual_punish_cb(interaction: discord.Interaction, 멤버: discord.Mem
     guild = interaction.guild
     display = format_member_name(멤버)
     if 멤버.top_role >= guild.me.top_role:
-        await interaction.followup.send(f"❌ **경고 실패:** {display} (봇 역할 순위를 확인해 주세요.)", delete_after=5)
+        await send_temp(interaction, f"❌ **경고 실패:** {display} (봇 역할 순위를 확인해 주세요.)", delete_after=5)
         return
     ok = await punish_user(guild, 멤버, 사유, str(interaction.user.name))
     if ok:
-        await interaction.followup.send(f"✅ **경고 완료:** {display}", delete_after=5)
+        await send_temp(interaction, f"✅ **경고 완료:** {display}", delete_after=5)
     else:
-        await interaction.followup.send(f"❌ **경고 실패:** {display} (조치 실행 실패)", delete_after=5)
+        await send_temp(interaction, f"❌ **경고 실패:** {display} (조치 실행 실패)", delete_after=5)
 
 @app_commands.describe(멤버="경고를 삭제할 멤버를 선택하세요.", 사유="경고 삭제 사유를 입력하세요.")
 @app_commands.default_permissions(moderate_members=True)
@@ -336,7 +342,7 @@ async def clear_punish_cb(interaction: discord.Interaction, 멤버: discord.Memb
     log_channel = guild.get_channel(WARNING_LOG_CHANNEL_ID)
 
     if 멤버.top_role >= guild.me.top_role:
-        await interaction.followup.send("❌ 대상 유저의 서열이 봇보다 높거나 같아 경고를 삭제할 수 없습니다.", delete_after=5)
+        await send_temp(interaction, "❌ 대상 유저의 서열이 봇보다 높거나 같아 경고를 삭제할 수 없습니다.", delete_after=5)
         return
     try:
         await 멤버.edit(timed_out_until=None, reason=f"경고 삭제: {사유}"[:512])
@@ -365,11 +371,11 @@ async def clear_punish_cb(interaction: discord.Interaction, 멤버: discord.Memb
             embed.description = action_description
             embed.add_field(name="📝 경고 삭제 사유", value=safe_text(사유)[:1024], inline=False)
             await log_channel.send(embed=embed)
-        await interaction.followup.send(f"🔓 {format_member_name(멤버)} 유저의 경고 삭제를 완료했습니다.\n📝 사유: {safe_text(사유)}", delete_after=5)
+        await send_temp(interaction, f"🔓 {format_member_name(멤버)} 유저의 경고 삭제를 완료했습니다.\n📝 사유: {safe_text(사유)}", delete_after=5)
     except discord.Forbidden:
-        await interaction.followup.send("❌ 봇의 권한 등급(서열)이 멤버 권한보다 낮아 조치를 거부당했습니다.", delete_after=5)
+        await send_temp(interaction, "❌ 봇의 권한 등급(서열)이 멤버 권한보다 낮아 조치를 거부당했습니다.", delete_after=5)
     except Exception as e:
-        await interaction.followup.send(f"❌ 예외 에러 발생: {e}", delete_after=5)
+        await send_temp(interaction, f"❌ 예외 에러 발생: {e}", delete_after=5)
 
 # ---------- 추방 = 영구 차단(밴) ----------
 @app_commands.describe(멤버="추방(영구 차단)할 멤버를 선택하세요.", 사유="추방 사유를 입력하세요.")
@@ -407,7 +413,7 @@ async def ban_member_cb(interaction: discord.Interaction, 멤버: discord.Member
         return
 
     safe_reason = discord.utils.escape_mentions(사유)
-    await interaction.followup.send(f"🔨 **추방(영구 차단) 완료:** {display}\n📝 **사유:** {safe_reason}\n다시 들어오려면 `/추방해제` 가 필요합니다.", delete_after=5)
+    await send_temp(interaction, f"🔨 **추방(영구 차단) 완료:** {display}\n📝 **사유:** {safe_reason}\n다시 들어오려면 `/추방해제` 가 필요합니다.", delete_after=5)
 
     embed = discord.Embed(title="🔨 유저 추방(영구 차단) 알림", color=discord.Color.red(), timestamp=discord.utils.utcnow())
     embed.add_field(name="👤 대상자", value=f"{멤버.mention} ({멤버.name})", inline=True)
@@ -565,14 +571,14 @@ async def unban_member_cb(interaction: discord.Interaction):
     try:
         bans = [entry async for entry in guild.bans(limit=None)]
     except discord.Forbidden:
-        await interaction.followup.send("❌ 봇에게 '멤버 차단하기' 권한이 없어 차단 목록을 불러올 수 없습니다.", delete_after=5)
+        await send_temp(interaction, "❌ 봇에게 '멤버 차단하기' 권한이 없어 차단 목록을 불러올 수 없습니다.", delete_after=5)
         return
     except discord.HTTPException as e:
-        await interaction.followup.send(f"❌ 차단 목록을 불러오지 못했습니다: `{e}`", delete_after=5)
+        await send_temp(interaction, f"❌ 차단 목록을 불러오지 못했습니다: `{e}`", delete_after=5)
         return
 
     if not bans:
-        await interaction.followup.send("✅ 이 서버에는 차단된 유저가 없습니다.", delete_after=5)
+        await send_temp(interaction, "✅ 이 서버에는 차단된 유저가 없습니다.", delete_after=5)
         return
 
     entries = []
@@ -829,9 +835,9 @@ async def clean_channel_cb(interaction: discord.Interaction):
     RUNNING_CLEANS.add(guild.id)
     try:
         new_channel = await _recreate_one_channel(interaction, channel)
-        await interaction.followup.send(f"✅ **청소 완료:** {new_channel.mention}\n채널 설정과 고정 메시지/포스트를 복원했습니다. 일반 메시지는 복원하지 않았습니다.", ephemeral=True, delete_after=5)
+        await send_temp(interaction, f"✅ **청소 완료:** {new_channel.mention}\n채널 설정과 고정 메시지/포스트를 복원했습니다. 일반 메시지는 복원하지 않았습니다.", ephemeral=True, delete_after=5)
     except Exception as exc:
-        await interaction.followup.send(f"❌ 청소에 실패했습니다. 기존 채널이 남아 있는지 확인해 주세요.\n`{str(exc)[:1200]}`", ephemeral=True, delete_after=5)
+        await send_temp(interaction, f"❌ 청소에 실패했습니다. 기존 채널이 남아 있는지 확인해 주세요.\n`{str(exc)[:1200]}`", ephemeral=True, delete_after=5)
     finally:
         RUNNING_CLEANS.discard(guild.id)
 
@@ -860,7 +866,7 @@ async def approve_user_cb(interaction: discord.Interaction, 유저: discord.Memb
     roles_to_add = [r for r in (역할1, 역할2) if r is not None]
     for r in roles_to_add:
         if r >= guild.me.top_role:
-            await interaction.followup.send(f"❌ **{r.name}** 역할의 서열이 봇의 서열보다 높거나 같아 지급할 수 없습니다.", delete_after=5)
+            await send_temp(interaction, f"❌ **{r.name}** 역할의 서열이 봇의 서열보다 높거나 같아 지급할 수 없습니다.", delete_after=5)
             return
     try:
         await 유저.add_roles(*roles_to_add, reason="관리자 인증 완료 승인")
@@ -871,9 +877,9 @@ async def approve_user_cb(interaction: discord.Interaction, 유저: discord.Memb
             done_embed.add_field(name="인증된 유저", value=유저.mention, inline=False)
             done_embed.add_field(name="부여받은 역할", value="\n".join(role.mention for role in roles_to_add), inline=False)
             await target_channel.send(embed=done_embed)
-        await interaction.followup.send(f"✅ 인증이 완료되었습니다. 역할 {len(roles_to_add)}개를 지급했습니다.", delete_after=5)
+        await send_temp(interaction, f"✅ 인증이 완료되었습니다. 역할 {len(roles_to_add)}개를 지급했습니다.", delete_after=5)
     except discord.Forbidden:
-        await interaction.followup.send("❌ 봇의 서열(역할 순위)이 타겟 유저 또는 지급 역할보다 낮아 처리에 실패했습니다.", delete_after=5)
+        await send_temp(interaction, "❌ 봇의 서열(역할 순위)이 타겟 유저 또는 지급 역할보다 낮아 처리에 실패했습니다.", delete_after=5)
 
 # ====================================================================
 # 🌐 번역 (모든 멤버 사용 가능)
@@ -1014,10 +1020,17 @@ async def place_below_panel(channel, panel_channel):
     """티켓을 안내 채널 바로 아래에 번호 순서대로 배치합니다."""
     if panel_channel is None:
         return
-    tickets = [c for c in channel.guild.text_channels
-               if c.id != channel.id and c.category_id == panel_channel.category_id
-               and c.position > panel_channel.position and _TICKET_TOPIC.search(c.topic or "")]
-    anchor = max(tickets, key=lambda c: (c.position, c.id), default=panel_channel)
+    # 안내 채널 바로 밑에 연달아 붙어 있는 티켓까지만 따라 내려갑니다. (멀리 떨어진 티켓은 무시)
+    siblings = sorted((c for c in channel.guild.text_channels
+                       if c.id != channel.id and c.category_id == panel_channel.category_id),
+                      key=lambda c: (c.position, c.id))
+    anchor = panel_channel
+    for other in siblings:
+        if (other.position, other.id) <= (panel_channel.position, panel_channel.id):
+            continue
+        if not _TICKET_TOPIC.search(other.topic or ""):
+            break
+        anchor = other
     try:
         await channel.move(after=anchor, reason="안내 채널 아래에 배치")
     except (discord.HTTPException, ValueError, TypeError) as exc:
@@ -1085,7 +1098,7 @@ async def open_ticket(interaction: discord.Interaction, *, kind: str, panel_id: 
             return
         gs[count_key] = number
         save_settings(GUILD_SETTINGS)
-        await interaction.followup.send(f"✅ {done_text}: {channel.mention}", ephemeral=True, delete_after=15)
+        await send_temp(interaction, f"✅ {done_text}: {channel.mention}", ephemeral=True, delete_after=15)
         await place_below_panel(channel, panel_channel)
 
     embed = discord.Embed(
@@ -1367,6 +1380,34 @@ def split_lines(lines: list, limit: int = 3800) -> list:
         chunks.append(current)
     return chunks
 
+def event_expired(event: dict) -> bool:
+    return bool(event.get("ended")) or discord.utils.utcnow() >= datetime.datetime.fromisoformat(event["deadline"])
+
+class EventCancelConfirmView(discord.ui.View):
+    def __init__(self, guild_id: int, message_id: int):
+        super().__init__(timeout=60)
+        self.guild_id, self.message_id = guild_id, message_id
+
+    @discord.ui.button(label="예", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = find_event(self.guild_id, self.message_id)
+        if not event or event_expired(event):
+            text = "⏰ 이벤트 참가 기간이 만료되었어요"
+        else:
+            participants = event.setdefault("participants", [])
+            if interaction.user.id in participants:
+                participants.remove(interaction.user.id)
+            event.get("scores", {}).pop(str(interaction.user.id), None)
+            save_settings(GUILD_SETTINGS)
+            text = "✅ 참가 취소가 완료되었어요."
+        await interaction.response.edit_message(content=text, view=None)
+        self.stop()
+
+    @discord.ui.button(label="아니오", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="👍 참가가 유지되었어요.", view=None)
+        self.stop()
+
 class EventView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -1374,8 +1415,7 @@ class EventView(discord.ui.View):
     @discord.ui.button(label="참가하기", emoji="✅", style=discord.ButtonStyle.success, custom_id="natto:event:join")
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
         event = find_event(interaction.guild.id, interaction.message.id)
-        if (not event or event.get("ended")
-                or discord.utils.utcnow() >= datetime.datetime.fromisoformat(event["deadline"])):
+        if not event or event_expired(event):
             await interaction.response.send_message("⏰ 이벤트 참가 기간이 만료되었어요", ephemeral=True)
             return
         participants = event.setdefault("participants", [])
@@ -1408,23 +1448,72 @@ class EventView(discord.ui.View):
             else:
                 await interaction.followup.send(embed=embed, ephemeral=True)
 
-WEEKDAYS = "월화수목금토일"
+    @discord.ui.button(label="참가취소", style=discord.ButtonStyle.danger, custom_id="natto:event:cancel")
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = find_event(interaction.guild.id, interaction.message.id)
+        if not event or event_expired(event):
+            await interaction.response.send_message("⏰ 이벤트 참가 기간이 만료되었어요", ephemeral=True)
+            return
+        if interaction.user.id not in event.get("participants", []):
+            await interaction.response.send_message("아직 참가하지 않았어요.", ephemeral=True)
+            return
+        warning = " 받은 점수도 함께 사라져요." if event.get("scores", {}).get(str(interaction.user.id)) else ""
+        await interaction.response.send_message(
+            f"참가를 취소하시겠어요?{warning}",
+            view=EventCancelConfirmView(interaction.guild.id, interaction.message.id), ephemeral=True,
+        )
 
-def _date_options() -> list:
+    @discord.ui.button(label="참가현황", style=discord.ButtonStyle.secondary, custom_id="natto:event:status")
+    async def status(self, interaction: discord.Interaction, button: discord.ui.Button):
+        event = find_event(interaction.guild.id, interaction.message.id)
+        if not event:
+            await interaction.response.send_message("❌ 이벤트 정보를 찾을 수 없습니다.", ephemeral=True)
+            return
+        participants = event.get("participants", [])
+        chunks = split_lines([f"<@{uid}>" for uid in participants]) or ["아직 참가자가 없어요."]
+        for index, chunk in enumerate(chunks):
+            embed = discord.Embed(title=f"참가현황 · {len(participants)}명" if index == 0 else None,
+                                  description=chunk, color=discord.Color.light_grey())
+            if index == 0:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+            else:
+                await interaction.followup.send(embed=embed, ephemeral=True)
+
+def parse_event_date(raw: str) -> datetime.date:
+    """'2027-03-15', '2027년 3월 15일', '3/15', '20270315' 형태를 받습니다. 연도를 빼면 다가오는 날짜입니다."""
+    text = raw.strip()
+    if re.fullmatch(r"\d{8}", text):
+        numbers = [int(text[:4]), int(text[4:6]), int(text[6:])]
+    else:
+        numbers = [int(n) for n in re.findall(r"\d+", text)]
     today = datetime.datetime.now(KST).date()
-    options = []
-    for offset in range(25):  # 디스코드 선택칸은 최대 25개
-        day = today + datetime.timedelta(days=offset)
-        label = f"{day.year}년 {day.month}월 {day.day}일 ({WEEKDAYS[day.weekday()]})"
-        options.append(discord.SelectOption(label=label, value=day.isoformat()))
-    return options
+    if len(numbers) == 3:
+        year, month, day = numbers
+        if year < 100:
+            year += 2000
+        return datetime.date(year, month, day)
+    if len(numbers) == 2:
+        date = datetime.date(today.year, *numbers)
+        return date if date >= today else datetime.date(today.year + 1, *numbers)
+    raise ValueError("날짜를 알 수 없습니다.")
 
-def _time_options() -> list:
-    options = []
-    for hour, minute in [(h, 0) for h in range(24)] + [(23, 59)]:
-        label = f"{'오전' if hour < 12 else '오후'} {hour % 12 or 12}:{minute:02d}"
-        options.append(discord.SelectOption(label=label, value=f"{hour:02d}:{minute:02d}"))
-    return options
+def parse_event_time(raw: str) -> datetime.time:
+    """'23:59', '오후 3:30', '15시 30분', '오전 9시', '3시 반', '1530' 형태를 받습니다."""
+    text = raw.strip().lower()
+    numbers = re.findall(r"\d+", text)
+    if len(numbers) == 1 and len(numbers[0]) in (3, 4):
+        numbers = [numbers[0][:-2], numbers[0][-2:]]
+    if len(numbers) not in (1, 2):
+        raise ValueError("시간을 알 수 없습니다.")
+    hour = int(numbers[0])
+    minute = int(numbers[1]) if len(numbers) == 2 else (30 if "반" in text else 0)
+    is_am = "오전" in text or "am" in text
+    is_pm = "오후" in text or "pm" in text
+    if is_am or is_pm:
+        if not 1 <= hour <= 12:
+            raise ValueError("오전/오후를 쓸 때는 1~12시로 적어주세요.")
+        hour = hour % 12 + (12 if is_pm else 0)
+    return datetime.time(hour, minute)
 
 async def has_active_event(guild: discord.Guild) -> bool:
     """진행 중인 이벤트가 있는지 확인합니다. 공지 글이 삭제됐다면 진행 중으로 치지 않습니다."""
@@ -1447,21 +1536,35 @@ async def has_active_event(guild: discord.Guild) -> bool:
 EVENT_BUSY_TEXT = "❌ 이미 게시된 이벤트가 있습니다. `/이벤트종료` 후 만들어 주세요."
 
 class EventCreateModal(discord.ui.Modal):
-    def __init__(self):
-        super().__init__(title="이벤트 생성", timeout=600)
-        self.title_input = discord.ui.TextInput(max_length=200)
-        self.content_input = discord.ui.TextInput(style=discord.TextStyle.paragraph, max_length=1500)
-        self.prize_input = discord.ui.TextInput(max_length=200)
-        self.date_select = discord.ui.Select(placeholder="날짜를 선택하세요", options=_date_options())
-        self.time_select = discord.ui.Select(placeholder="시간을 선택하세요", options=_time_options())
+    def __init__(self, values: dict = None):
+        super().__init__(title="이벤트 생성", timeout=900)
+        values = values or {}
+        tomorrow = datetime.datetime.now(KST).date() + datetime.timedelta(days=1)
+        self.title_input = discord.ui.TextInput(max_length=200, default=values.get("title"))
+        self.content_input = discord.ui.TextInput(style=discord.TextStyle.paragraph, max_length=1500, default=values.get("content"))
+        self.prize_input = discord.ui.TextInput(max_length=200, default=values.get("prize"))
+        self.date_input = discord.ui.TextInput(max_length=20, default=values.get("date", tomorrow.isoformat()), placeholder="예) 2027-03-15")
+        self.time_input = discord.ui.TextInput(max_length=20, default=values.get("time", "23:59"), placeholder="예) 23:59 또는 오후 3:30")
         for text, component in (("이벤트 제목", self.title_input), ("이벤트 내용", self.content_input),
-                                ("이벤트 경품", self.prize_input), ("만료 날짜", self.date_select), ("만료 시간", self.time_select)):
+                                ("이벤트 경품", self.prize_input), ("만료 날짜 (년-월-일)", self.date_input), ("만료 시간 (시:분)", self.time_input)):
             self.add_item(discord.ui.Label(text=text, component=component))
 
+    def values(self) -> dict:
+        return {"title": self.title_input.value, "content": self.content_input.value, "prize": self.prize_input.value,
+                "date": self.date_input.value, "time": self.time_input.value}
+
     async def on_submit(self, interaction: discord.Interaction):
-        deadline = datetime.datetime.fromisoformat(f"{self.date_select.values[0]}T{self.time_select.values[0]}").replace(tzinfo=KST)
-        if deadline <= discord.utils.utcnow():
-            await interaction.response.send_message("❌ 만료일이 이미 지난 시간입니다. `/이벤트`를 다시 실행해 주세요.", ephemeral=True)
+        try:
+            date = parse_event_date(self.date_input.value)
+            time = parse_event_time(self.time_input.value)
+            deadline = datetime.datetime.combine(date, time, tzinfo=KST)
+            if deadline <= discord.utils.utcnow():
+                raise ValueError("이미 지난 시간입니다.")
+        except ValueError:
+            await interaction.response.send_message(
+                "❌ 만료 날짜/시간을 확인해 주세요. (지난 시간은 안 됩니다)\n예) `2027-03-15` / `23:59` 또는 `오후 3:30`",
+                view=EventRetryView(self.values()), ephemeral=True,
+            )
             return
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
@@ -1489,6 +1592,16 @@ class EventCreateModal(discord.ui.Modal):
             }
             save_settings(GUILD_SETTINGS)
         await interaction.followup.send(f"✅ 이벤트가 등록되었습니다: {message.jump_url}", ephemeral=True)
+
+class EventRetryView(discord.ui.View):
+    """입력이 틀렸을 때, 적었던 내용을 그대로 담아 팝업을 다시 엽니다."""
+    def __init__(self, values: dict):
+        super().__init__(timeout=600)
+        self.values_to_restore = values
+
+    @discord.ui.button(label="다시 입력", style=discord.ButtonStyle.primary)
+    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(EventCreateModal(self.values_to_restore))
 
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
@@ -1621,8 +1734,12 @@ def build_member_guide_embed() -> discord.Embed:
         inline=False,
     )
     embed.add_field(
-        name="🔊 TTS",
-        value="음성방에 들어간 뒤 `/tts시작` 하면 나또봇이 들어옵니다.\n그 음성방 채팅에 쓴 글을 읽어줍니다. (한글·영어)\n`/tts종료`로 끕니다.",
+        name="TTS",
+        value=(
+            "음성 채널 채팅에 본인이나 다른 사람이 쓴 글을 음성으로 읽어 줍니다. (한글·영어)\n"
+            "`/tts종료`로 종료합니다.\n\n"
+            "**사용** 원하는 음성 채널에 들어간 뒤, 그 채널 채팅에서 `/tts시작`"
+        ),
         inline=False,
     )
     return embed
@@ -1636,7 +1753,7 @@ def build_admin_guide_embed() -> discord.Embed:
     )
     embed.add_field(
         name="🔊 TTS",
-        value="음성방에서 `/tts시작` → 음성방 채팅을 읽어줍니다. `/tts종료`. 모든 멤버 사용 가능.",
+        value="원하는 음성 채널에 들어간 뒤 그 채팅에서 `/tts시작`, 끌 때는 `/tts종료`. 모든 멤버 사용 가능.",
         inline=False,
     )
     embed.add_field(
@@ -1700,6 +1817,17 @@ def build_admin_guide_embed() -> discord.Embed:
         inline=False,
     )
     return embed
+
+async def refresh_event_buttons(guild: discord.Guild):
+    event = GUILD_SETTINGS.get(guild.id, {}).get("active_event")
+    channel = guild.get_channel(event["channel_id"]) if event else None
+    if channel is None:
+        return
+    try:
+        message = await channel.fetch_message(event["message_id"])
+        await message.edit(view=EventView())
+    except discord.HTTPException as exc:
+        print(f"이벤트 버튼 갱신 실패: {exc}")
 
 async def publish_guides(guild: discord.Guild):
     """버전이 바뀌면 가이드 채널의 모든 메시지를 지우고 새 가이드를 올립니다."""
@@ -1784,10 +1912,22 @@ async def _tts_worker(guild: discord.Guild):
                 continue
             done = asyncio.Event()
             source = discord.FFmpegOpusAudio(path, executable=FFMPEG_PATH)
-            voice.play(source, after=lambda error: loop.call_soon_threadsafe(done.set))
+            errors = []
+            def _after(error):
+                errors.append(error)
+                loop.call_soon_threadsafe(done.set)
+            voice.play(source, after=_after)
             await asyncio.wait_for(done.wait(), timeout=60)
+            if errors and errors[0]:
+                raise errors[0]
         except Exception as exc:
             print(f"TTS 재생 실패: {type(exc).__name__}: {exc}")
+            voice = guild.voice_client
+            if voice is not None:
+                try:
+                    await voice.channel.send(f"⚠️ 음성을 만들거나 재생하지 못했어요. ({type(exc).__name__})", delete_after=10)
+                except discord.HTTPException:
+                    pass
         finally:
             if path and os.path.exists(path):
                 try: os.unlink(path)
@@ -1799,15 +1939,25 @@ def _stop_tts_worker(guild_id: int):
         worker.cancel()
     _TTS_QUEUES.pop(guild_id, None)
 
+def _start_tts_worker(guild: discord.Guild):
+    _stop_tts_worker(guild.id)
+    _TTS_QUEUES[guild.id] = asyncio.Queue()
+    _TTS_WORKERS[guild.id] = asyncio.create_task(_tts_worker(guild))
+
 def queue_tts(message: discord.Message):
     voice = message.guild.voice_client
-    queue = _TTS_QUEUES.get(message.guild.id)
-    if voice is None or queue is None or voice.channel.id != message.channel.id:
+    if voice is None or voice.channel.id != message.channel.id:
         return
     if message.content.startswith(("/", "!")):
         return
     text = clean_tts_text(message.clean_content)
-    if text and queue.qsize() < 20:
+    if not text:
+        return
+    worker = _TTS_WORKERS.get(message.guild.id)
+    if worker is None or worker.done():
+        _start_tts_worker(message.guild)
+    queue = _TTS_QUEUES[message.guild.id]
+    if queue.qsize() < 20:
         queue.put_nowait(text)
 
 @app_commands.guild_only()
@@ -1838,9 +1988,7 @@ async def tts_start_cb(interaction: discord.Interaction):
             await guild.voice_client.disconnect(force=True)
         await interaction.followup.send("❌ 음성방에 연결하지 못했습니다. 관리자에게 알려주세요.")
         return
-    _stop_tts_worker(guild.id)
-    _TTS_QUEUES[guild.id] = asyncio.Queue()
-    _TTS_WORKERS[guild.id] = asyncio.create_task(_tts_worker(guild))
+    _start_tts_worker(guild)
     await interaction.followup.send(f"🔊 TTS를 시작해요! {target.mention} 채팅에 글을 쓰면 읽어드려요. 끝내려면 `/tts종료`")
 
 @app_commands.guild_only()
@@ -1890,13 +2038,14 @@ async def on_member_join(member: discord.Member):
     auth_channel = guild.get_channel(AUTH_CHANNEL_ID)
     if auth_channel:
         embed = discord.Embed(
-            title=f"안녕하세요 {member.mention}님!",
+            title=f"안녕하세요 {member.display_name}님!"[:256],
             description=AUTH_EMBED_CONTENT,
             color=discord.Color.blurple(), timestamp=discord.utils.utcnow(),
         )
         embed.set_thumbnail(url=member.display_avatar.url)
         try:
-            await auth_channel.send(embed=embed)
+            # 제목 안에서는 멘션이 표시되지 않아, 멘션은 임베드 밖에 보냅니다.
+            await auth_channel.send(content=member.mention, embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
         except discord.HTTPException as exc:
             print(f"인증 안내 메세지 전송 실패: {exc}")
 
@@ -1999,7 +2148,7 @@ _reg("경고삭제", "타임아웃을 풀고 경고 단계를 1단계 감면합�
 _reg("추방", "멤버를 서버에서 영구 차단합니다.", ban_member_cb, admin=True)
 _reg("추방해제", "차단된 유저 목록에서 선택해 차단을 해제합니다.", unban_member_cb, admin=True)
 _reg("청소", "현재 채널을 동일 설정으로 새로 만들어 메시지를 비웁니다.", clean_channel_cb, admin=True)
-_reg("역할지급", "선택한 멤버에게 역할을 지급합니다.", give_role_cb)
+_reg("역할지급", "선택한 멤버에게 역할을 지급합니다.", give_role_cb, admin=True)
 _reg("이벤트", "팝업에서 만료일을 선택해 이벤트를 생성합니다.", event_create_cb, admin=True)
 _reg("점수지급", "진행 중인 이벤트의 점수를 지급합니다.", score_add_cb, admin=True)
 _reg("점수제거", "진행 중인 이벤트의 점수를 제거합니다.", score_remove_cb, admin=True)
@@ -2014,6 +2163,7 @@ async def on_ready():
         try:
             await ensure_soriham_panel(guild)
             await ensure_request_panel(guild)
+            await refresh_event_buttons(guild)
             async with get_lock(guild.id):
                 await publish_patch_note(guild)
                 await publish_guides(guild)
